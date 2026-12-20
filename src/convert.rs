@@ -496,13 +496,11 @@ pub struct Probe {
     pub w: i64,
     pub h: i64,
     pub vidx: i64,
-    pub nvideo: usize,
     /// Container duration, and the duration of the chosen video track.
     pub dur: f64,
     pub vdur: Option<f64>,
     pub acodec: Option<String>,
     pub aidx: Option<i64>,
-    pub bytes: i64,
 }
 
 /// The main video track is the one with the biggest picture (Yi files carry two 640x360 preview copies).
@@ -527,12 +525,10 @@ pub fn probe(cfg: &Config, path: &Path, cancel: &dyn Fn() -> bool) -> Result<Pro
         w: v["width"].as_i64().unwrap_or(0),
         h: v["height"].as_i64().unwrap_or(0),
         vidx: v["index"].as_i64().unwrap_or(0),
-        nvideo: vs.len(),
         dur: num(&j["format"]["duration"]).or(vdur).unwrap_or(0.0),
         vdur,
         acodec: a.and_then(|a| a["codec_name"].as_str()).map(String::from),
         aidx: a.and_then(|a| a["index"].as_i64()),
-        bytes: j["format"]["size"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
     })
 }
 
@@ -695,7 +691,6 @@ pub struct Cx<'a> {
 pub struct ClipOut {
     /// done | dry | ok (trial) | kept | hevc | bad | gone | changed | conflict | error | young | aborted
     pub state: &'static str,
-    pub size: i64,
     pub new_size: i64,
     pub saving: f64,
     pub secs: f64,
@@ -714,15 +709,15 @@ pub struct ClipOut {
 }
 
 impl ClipOut {
-    fn new(state: &'static str, size: i64) -> ClipOut {
-        ClipOut { state, size, ..Default::default() }
+    fn new(state: &'static str) -> ClipOut {
+        ClipOut { state, ..Default::default() }
     }
-    fn err(state: &'static str, size: i64, msg: impl Into<String>) -> ClipOut {
-        ClipOut { state, size, err: msg.into(), ..Default::default() }
+    fn err(state: &'static str, msg: impl Into<String>) -> ClipOut {
+        ClipOut { state, err: msg.into(), ..Default::default() }
     }
 }
 
-/// Test hook: the "crash" point to stop at (thread-local, so tests run in parallel).
+// Test hook: the "crash" point to stop at (thread-local, so tests run in parallel).
 #[cfg(test)]
 thread_local! {
     pub static CRASH: std::cell::RefCell<Option<&'static str>> = const { std::cell::RefCell::new(None) };
@@ -764,32 +759,32 @@ pub fn process_clip(cx: &Cx, clip: &QClip) -> ClipOut {
     let (cfg, q) = (cx.cfg, &cx.e.q);
     let cancel = || cx.job.cancelled();
     let rel = clip.path.as_str();
-    let Some(rel_path) = quarantine::safe_rel(rel) else { return ClipOut::err("error", clip.size, "небезопасный путь") };
+    let Some(rel_path) = quarantine::safe_rel(rel) else { return ClipOut::err("error", "небезопасный путь") };
     let src = cx.root.join(&cx.e.camera).join(&rel_path);
     let t_all = Instant::now();
 
     let meta = match std::fs::metadata(&src) {
         Ok(m) if m.is_file() => m,
-        Ok(_) => return ClipOut::err("error", clip.size, "это не файл"),
+        Ok(_) => return ClipOut::err("error", "это не файл"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let mut o = ClipOut::new("gone", clip.size);
+            let mut o = ClipOut::new("gone");
             o.io = true; // the share may be gone, not the file
             return o;
         }
         Err(e) => {
-            let mut o = ClipOut::err("error", clip.size, e.to_string());
+            let mut o = ClipOut::err("error", e.to_string());
             o.io = true;
             return o;
         }
     };
     if meta.len() as i64 != clip.size {
-        return ClipOut::err("changed", clip.size, "размер изменился после индекса");
+        return ClipOut::err("changed", "размер изменился после индекса");
     }
     let mtime = secs_of(meta.modified());
     if cx.mode != Mode::Trial && q.min_age_hours > 0 && (db::now() - mtime) < q.min_age_hours as i64 * 3600 {
-        return ClipOut::new("young", clip.size);
+        return ClipOut::new("young");
     }
-    let mut out = ClipOut::new("error", clip.size);
+    let mut out = ClipOut::new("error");
     out.mtime = mtime;
 
     let sp = match probe(cfg, &src, &cancel) {

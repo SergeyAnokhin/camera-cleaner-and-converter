@@ -66,7 +66,7 @@ async fn stop(State(app): State<Shared>) -> ApiResult {
 async fn drift_ok(State(app): State<Shared>, Json(v): Json<Value>) -> ApiResult {
     let cam = v.get("camera_id").and_then(Value::as_i64).ok_or_else(|| bad("нужен camera_id"))?;
     let day = v.get("day").and_then(Value::as_i64).ok_or_else(|| bad("нужен day"))?;
-    let end = day.max((db::now().div_euclid(86400)));
+    let end = day.max(db::now().div_euclid(86400));
     with_db(&app, move |conn| Ok(monthly::accept_drift(conn, cam, end))).await?.map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
