@@ -365,7 +365,7 @@ pub fn parse_zones(v: &Value) -> Result<Vec<Zone>, String> {
     let mut out = Vec::new();
     for z in arr {
         let kind = z.get("kind").and_then(Value::as_str).unwrap_or("");
-        if kind != "plausible" && kind != "noise" {
+        if kind != "plausible" && kind != "noise" && kind != "clear" {
             return Err(format!("зона: неизвестный вид «{kind}»"));
         }
         let pts = z.get("points").and_then(Value::as_array).ok_or("зона без точек")?;

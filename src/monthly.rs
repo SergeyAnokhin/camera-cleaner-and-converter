@@ -426,7 +426,7 @@ fn run(h: &Handles, cfg: &Config, db_path: &Path, run_id: i64, opts: &MOpts, cam
         m.restep(&label(3), units);
         let t = Instant::now();
         let before = m.snapshot().done;
-        let r = analysis::run_motion(m, cfg, db_path, &crate::motion::Params::default(), eps.clone(), &MotionOpts { scope: Scope::All, limit: None, only_stale: false, since: None });
+        let r = analysis::run_motion(m, cfg, db_path, &crate::motion::Params::default(), eps.clone(), &MotionOpts { scope: Scope::All, limit: None, only_stale: false, since: None, keep_done: false });
         let done = m.snapshot().done.saturating_sub(before);
         walls.insert("motion", (t.elapsed().as_secs_f64(), done));
         match r {

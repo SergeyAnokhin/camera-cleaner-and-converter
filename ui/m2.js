@@ -2,9 +2,9 @@
 // camclean web UI, stages M2 + M3: profile / motion / detector / blocks on the "Этапы" screen, block screen, quarantine screen.
 // Loaded before app.js; uses its helpers (api, esc, fb, int, nf, pct, fdur, fdate, ftime, kpi, badge, toast, view, $, roleBadge).
 
-let SJOB = null, AJOB = null, M2 = null, BLK = null, m2Sel = null, m2Scope = "dense", m2Limit = "", m2Built = null, m2Samples = true;
+let SJOB = null, AJOB = null, RESUME = null, M2 = null, BLK = null, m2Sel = null, m2Scope = "dense", m2Limit = "", m2Built = null, m2Samples = true;
 
-const KIND_LABEL = { profile: "🎚️ Профиль", motion: "🏃 Движение", detect: "🎯 Люди и звери", escalate: "🤖 ИИ для спорного", apply: "🗑️ Перенос в карантин", restore: "↩️ Возврат из карантина", purge: "🔥 Окончательное удаление", learn: "🧠 Пересчёт после правки методики" };
+const KIND_LABEL = { profile: "🎚️ Профиль", motion: "🏃 Движение", detect: "🎯 Люди и звери", escalate: "🤖 ИИ для спорного", apply: "🗑️ Перенос в карантин", restore: "↩️ Возврат из карантина", purge: "🔥 Окончательное удаление", learn: "🧠 Пересчёт после правки методики", chain: "🔗 Всё по порядку" };
 const BLOCK_KIND = { static: "статика", calm: "без движения вне маски", whole: "вся эпоха", coop: "по дням", trap: "статика", empty: "пустая комната", broken: "битые файлы" };
 const RISK_TEXT = { needs_detect: "В части клипов с движением детектор людей и хищников ещё не работал (этап «Люди и звери»): запустите его на экране «Этапы» и пересоберите блоки либо решайте строго по кадрам." };
 const BATCH_STATE = { planned: ["в очереди", ""], moving: ["⏳ переносится", "run"], done: ["✅ в карантине", "ok"], dry: ["🧪 сухой прогон", "warn"], restoring: ["⏳ возвращается", "run"], restored: ["↩️ возвращено", ""], purging: ["⏳ удаляется", "run"], purged: ["🔥 удалено", ""] };
@@ -19,15 +19,18 @@ async function ensureRoles() {
 // ---------- job bar and polling (called from app.js) ----------
 async function m2Poll() {
   [SJOB, AJOB] = await Promise.all([api("/api/stage/job"), api("/api/apply/job")]);
+  if (SJOB.running) RESUME = null;
+  else { try { RESUME = await api("/api/stage/resume"); } catch (e) { RESUME = null; } }
 }
 
 function m2JobBar() {
   for (const [j, stop] of [[SJOB, "m2stop"], [AJOB, "m2astop"]]) {
     if (!j || !j.running) continue;
-    const el = Math.max(1, Date.now() / 1000 - j.started), rate = j.done / el, left = j.todo - j.done;
+    const eta = stop === "m2stop" ? jobEtaHtml(j) : (() => { const el = Math.max(1, Date.now() / 1000 - j.started), rate = j.done / el; return `${nf(rate * 60, 0)}/мин · осталось ≈ ${rate > 0 ? fdur((j.todo - j.done) / rate) : "…"}`; })();
+    const pause = stop === "m2stop" ? `<button data-m2="m2pause" data-on="${j.paused ? 0 : 1}" ${j.stopping ? "disabled" : ""}>${j.paused ? "▶️ Продолжить" : "⏸ Пауза"}</button>` : "";
     return `<b>${KIND_LABEL[j.kind] || j.kind}</b>${j.step ? `<span>${esc(j.step)}</span>` : ""}<span>${int(j.done)} / ${int(j.todo)} (${pct(j.done, j.todo)})${j.share_waiting ? " · ⏳ жду шару" : ""}</span>
       <div class="bar"><i style="width:${j.todo ? (100 * j.done) / j.todo : 0}%"></i></div>
-      <span>${nf(rate * 60, 0)}/мин · осталось ≈ ${rate > 0 ? fdur(left / rate) : "…"}</span>
+      <span>${eta}</span>${pause}
       <button data-m2="${stop}" ${j.stopping ? "disabled" : ""}>${j.stopping ? "Останавливаю…" : "⏹ Остановить"}</button>`;
   }
   return null;
@@ -35,6 +38,32 @@ function m2JobBar() {
 
 // ---------- Этапы: profile / motion / blocks ----------
 function m2Epochs() { return (M2 && M2.epochs) || []; }
+
+// The choice of epochs survives a reload: it is the user's, not the program's.
+const M2_SEL_KEY = "camclean.m2sel";
+function m2SelLoad(list) {
+  try {
+    const raw = localStorage.getItem(M2_SEL_KEY);
+    if (raw !== null) { const ids = new Set(JSON.parse(raw)); return new Set(list.filter((e) => ids.has(e.id)).map((e) => e.id)); }
+  } catch (e) { /* ignore */ }
+  return new Set(list.map((e) => e.id));
+}
+function m2SelSave() { try { localStorage.setItem(M2_SEL_KEY, JSON.stringify([...m2Sel])); } catch (e) { /* ignore */ } }
+// Redraws the table and sets the header tick: all / none / some (a dash).
+function m2Paint() {
+  const box = $("#m2box"); if (!box) return;
+  const y = window.scrollY;
+  box.innerHTML = m2StageHtml();
+  const all = $("#m2all"), n = m2Epochs().length;
+  if (all) { all.checked = n > 0 && m2Sel.size >= n; all.indeterminate = m2Sel.size > 0 && m2Sel.size < n; }
+  window.scrollTo(0, y);
+}
+// Epochs with something left to do for the chosen scope.
+function m2Unfinished(e) {
+  if (!e.needs_analysis) return false;
+  const pr = e.profile, mo = e.motion, dt = e.detect;
+  return !(pr.has_profile && pr.windows_done >= pr.windows) || (m2Scope === "all" ? mo.pending_all : mo.pending_dense) > 0 || !!(dt && dt.needed && (dt.pending > 0 || (m2Samples && dt.samples_pending > 0)));
+}
 
 function m2Forecast(list) {
   const w = Math.max(OV.workers, 1);
@@ -57,7 +86,7 @@ function m2StageHtml() {
   if (!list.length) {
     return `<div class="hint warn">📍 Нет ни одной эпохи с ролью (эпох всего: ${int(M2.epochs_total)}). Анализ работает только по эпохам, которым вы выбрали роль на экране <a href="#/epochs">📍 Эпохи</a>: так шумовая маска и методика берутся под конкретный ракурс и задачу камеры.</div>`;
   }
-  if (!m2Sel) m2Sel = new Set(list.map((e) => e.id));
+  if (!m2Sel) m2Sel = m2SelLoad(list);
   const pick = list.filter((e) => m2Sel.has(e.id));
   const f = m2Forecast(pick), sc = m2Scope;
   const lim = Number(m2Limit) > 0 ? Number(m2Limit) : 0;
@@ -86,9 +115,9 @@ function m2StageHtml() {
   const detSecs = (detN * M2.detect.secs) / Math.max(OV.workers, 1);
   const model = M2.detect.model;
   const modelHint = model.ok ? `🎯 YOLOv8s: <span class="mono">${esc(model.path)}</span> · метод ${esc(M2.detect.method)}` : `<span class="badge bad">❌ нет модели YOLO</span> ${esc(model.error)}`;
-  return `${lastNotes}
+  return `${resumeCardHtml(RESUME)}${lastNotes}
     <p class="muted">🎞️ ${esc(M2.ffmpeg.version)} · метод ${esc(M2.method)} · шара только читается; можно остановить и продолжить (результат пишется после каждого клипа).</p>
-    <table><tr><th></th><th>Камера и эпоха</th><th>Роль</th><th class="n">Весь объём</th><th class="n" title="Часы, где ≥ ${M2.dense_clips} клипов">Плотные часы</th><th>Профиль (маски)</th><th>Движение</th><th class="n">К анализу</th><th title="YOLO на клипах с движением вне маски">Люди и звери</th></tr>${rows}</table>
+    <table><tr><th><input type="checkbox" id="m2all" title="Выбрать все эпохи / снять все"></th><th>Камера и эпоха</th><th>Роль</th><th class="n">Весь объём</th><th class="n" title="Часы, где ≥ ${M2.dense_clips} клипов">Плотные часы</th><th>Профиль (маски)</th><th>Движение</th><th class="n">К анализу</th><th title="YOLO на клипах с движением вне маски">Люди и звери</th></tr>${rows}</table>
     <div class="toolbar">
       <label>Охват движения: <select id="m2scope"><option value="dense" ${sc === "dense" ? "selected" : ""}>только плотные часы (≥ ${M2.dense_clips} клипов в час)</option><option value="all" ${sc === "all" ? "selected" : ""}>все клипы эпохи</option></select></label>
       <label title="Пробный запуск: N подряд идущих клипов самого плотного участка эпохи (из них склеиваются блоки). Пусто — без ограничения">пробный запуск, клипов подряд на эпоху: <input type="number" id="m2limit" min="0" style="width:90px" value="${esc(m2Limit)}" placeholder="все"></label>
@@ -100,7 +129,8 @@ function m2StageHtml() {
       <button class="primary" data-m2="motion" ${pick.some((e) => e.needs_analysis) ? "" : "disabled"}>▶️ 2. Движение</button>
       <button class="primary" data-m2="detect" ${model.ok && pick.some((e) => e.detect && e.detect.needed) ? "" : "disabled"} title="YOLO на клипах с движением вне маски; нужны профиль и движение">▶️ 3. Люди и звери (YOLO)</button>
       <button class="primary" data-m2="blocks" ${list.length ? "" : "disabled"}>🗂️ 4. Собрать блоки</button>
-      <button data-m2="selall">выбрать все</button><button data-m2="selnone">снять все</button>
+      <button class="primary" data-m2="chain" ${pick.some((e) => e.needs_analysis) ? "" : "disabled"} title="Профиль → движение → люди и звери → блоки одним запуском, с общей оценкой времени. Паузу и остановку можно нажать в любой момент.">🔗 Всё по порядку</button>
+      <button data-m2="seltodo" title="Оставить галочки только у эпох, где ещё что-то не посчитано">☑️ Только недоделанные</button>
     </div>
     <div class="card"><b>⏳ Прогноз для выбранных эпох (${pick.length}), потоков ${OV.workers}, 0 €:</b><br>
       🎚️ профиль: ${f.prof ? `${int(f.prof)} клипов-образцов ≈ ${fdur(f.profSecs)}` : "готово"} ·
@@ -110,12 +140,8 @@ function m2StageHtml() {
     <div id="m2built">${m2Built ? m2BuiltHtml(m2Built) : ""}</div>`;
 }
 
-function m2RunHtml() {
-  const st = SJOB, el = Math.max(1, Date.now() / 1000 - st.started), rate = st.done / el, left = st.todo - st.done;
-  return `${st.share_waiting ? `<div class="hint warn">⏳ Шара не отвечает — жду её возвращения (потоков в ожидании: ${st.share_waiting}). Ничего не потеряно.</div>` : ""}
-    <p>⏳ Идёт «${KIND_LABEL[st.kind] || st.kind}» · прошло ${fdur(el)} · <b>${int(st.done)}</b> из ${int(st.todo)} (${pct(st.done, st.todo)}) · ${nf(rate * 60, 0)}/мин · осталось ≈ ${rate > 0 ? fdur(left / rate) : "…"}${st.failed ? ` · не читаются: ${int(st.failed)}` : ""}</p>
-    <div class="meter" style="height:10px"><i style="width:${st.todo ? (100 * st.done) / st.todo : 0}%"></i></div>
-    <table><tr><th>Эпоха</th><th>Состояние</th><th class="n">Готово</th><th>Ход</th><th class="n">Ошибок</th><th>Сообщение</th></tr>
+function m2UnitsHtml(st) {
+  return `<table><tr><th>Эпоха</th><th>Состояние</th><th class="n">Готово</th><th>Ход</th><th class="n">Ошибок</th><th>Сообщение</th></tr>
     ${st.units.map((u) => `<tr><td>${esc(u.name)}</td><td>${badge(u.state === "working" ? "scanning" : u.state)}</td><td class="n">${int(u.done)} / ${int(u.total)}</td><td style="min-width:120px"><div class="meter"><i style="width:${u.total ? (100 * u.done) / u.total : 0}%"></i></div></td><td class="n">${u.bad ? `<span class="badge warn">${int(u.bad)}</span>` : 0}</td><td class="muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(u.message)}">${esc(u.message)}</td></tr>`).join("")}</table>`;
 }
 
@@ -131,14 +157,14 @@ async function renderStagesM2(first) {
   if (!box) return;
   if (SJOB && SJOB.running) {
     box.dataset.mode = "run";
-    box.innerHTML = m2RunHtml();
+    liveRender(box, SJOB);
     return;
   }
   if (first || box.dataset.mode !== "pick") {
     try { M2 = await api("/api/stage/overview"); } catch (e) { box.innerHTML = `<div class="hint bad">❌ ${esc(e.message)}</div>`; return; }
     await ensureRoles();
     box.dataset.mode = "pick";
-    box.innerHTML = m2StageHtml();
+    m2Paint();
   }
 }
 
@@ -397,8 +423,22 @@ document.addEventListener("click", async (e) => {
         b.disabled = false;
         toast(`🗂️ блоков: ${m2Built.blocks}`); break;
       }
-      case "selall": m2Sel = new Set(m2Epochs().map((x) => x.id)); $("#m2box").innerHTML = m2StageHtml(); break;
-      case "selnone": m2Sel = new Set(); $("#m2box").innerHTML = m2StageHtml(); break;
+      case "seltodo": m2Sel = new Set(m2Epochs().filter(m2Unfinished).map((x) => x.id)); m2SelSave(); m2Paint(); break;
+      case "chain": {
+        const ids = [...m2Sel];
+        if (!ids.length) return alert("Выберите хотя бы одну эпоху");
+        const limit = Number($("#m2limit").value) || null;
+        m2Limit = limit ? String(limit) : "";
+        const pick = m2Epochs().filter((e) => m2Sel.has(e.id)), f = m2Forecast(pick), pn = m2Scope === "all" ? f.mot.all : f.mot.dense, w = Math.max(OV.workers, 1);
+        const motN = limit ? Math.min(pn, limit * pick.length) : pn, dn = f.det + (m2Samples ? f.detSamples : 0);
+        const detN = limit ? Math.min(dn, limit * pick.filter((e) => e.detect && e.detect.needed).length) : dn;
+        const plan_secs = { profile: f.profSecs, motion: (motN * M2.motion_secs) / w, detect: (detN * M2.detect.secs) / w, blocks: 30 };
+        await api("/api/stage/chain/start", { epochs: ids, scope: m2Scope, limit, samples: m2Samples, plan_secs });
+        lastRunning = true; await poll(); break;
+      }
+      case "m2pause": await api("/api/stage/pause", { on: b.dataset.on === "1" }); await poll(); break;
+      case "resume": await api("/api/stage/resume", {}); toast("▶️ Продолжаю с места остановки"); lastRunning = true; await poll(); break;
+      case "forget": await api("/api/stage/resume/forget", {}); RESUME = null; if ($("#m2box") && $("#m2box").dataset.mode === "pick") m2Paint(); else if (typeof render === "function") await render(); break;
       case "m2stop": case "m2astop": await api(act === "m2stop" ? "/api/stage/stop" : "/api/apply/stop", {}); await poll(); break;
       case "approve": await blockDecide("approve"); break;
       case "except": await blockDecide("approve_except"); break;
@@ -424,15 +464,20 @@ function playClip(btn) {
 }
 
 document.addEventListener("change", async (e) => {
+  if (e.target.id === "m2all") {
+    m2Sel = e.target.checked ? new Set(m2Epochs().map((x) => x.id)) : new Set();
+    m2SelSave(); m2Paint();
+    return;
+  }
   const ep = e.target.closest("[data-m2ep]");
   if (ep) {
     m2Sel = new Set([...document.querySelectorAll("[data-m2ep]")].filter((x) => x.checked).map((x) => Number(x.dataset.m2ep)));
-    const y = window.scrollY; $("#m2box").innerHTML = m2StageHtml(); window.scrollTo(0, y);
+    m2SelSave(); m2Paint();
     return;
   }
   if (e.target.id === "m2scope" || e.target.id === "m2limit" || e.target.id === "m2samples") {
     if (e.target.id === "m2scope") m2Scope = e.target.value; else if (e.target.id === "m2samples") m2Samples = e.target.checked; else m2Limit = e.target.value;
-    const y = window.scrollY; $("#m2box").innerHTML = m2StageHtml(); window.scrollTo(0, y);
+    m2Paint();
     return;
   }
   if (e.target.id === "b-maps") return toggleMaps();

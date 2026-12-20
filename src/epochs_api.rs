@@ -25,6 +25,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/epochs/camera/{name}/trim", post(trim))
         .route("/api/epochs/camera/{name}/around", get(around))
         .route("/api/epoch/{id}", get(detail).post(update))
+        .route("/api/epoch/{id}/zones", get(zones_of))
         .route("/api/epoch/{id}/confirm", post(confirm))
         .route("/api/epoch/{id}/move", post(move_start))
         .route("/api/epoch/{id}/merge", post(merge))
@@ -212,6 +213,13 @@ async fn around(State(app): State<Shared>, Path(name): Path<String>, Query(q): Q
 async fn detail(State(app): State<Shared>, Path(id): Path<i64>) -> ApiResult {
     let res = with_db(&app, move |conn| profiles::epoch_detail(conn, id)).await?;
     res.map(Json).ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, "эпоха не найдена".into()))
+}
+
+/// The zones of an epoch (light: no frames) with how many motion results were made with them and how
+/// many with older ones. The live monitor draws the zones from here and the zone editor asks after a save.
+async fn zones_of(State(app): State<Shared>, Path(id): Path<i64>) -> ApiResult {
+    let res = with_db(&app, move |conn| crate::analysis::zones_state(conn, id)).await?;
+    Ok(Json(res))
 }
 
 fn opt_string(v: &Value, key: &str) -> Option<String> {

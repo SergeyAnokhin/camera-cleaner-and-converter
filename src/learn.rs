@@ -1267,7 +1267,7 @@ fn run_steps(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, e: &EpochInfo, s
         match *s {
             "motion" => {
                 job.restep(&label, one());
-                analysis::run_motion(job, cfg, db_path, &Params::default(), vec![e.clone()], &MotionOpts { scope: Scope::All, limit: None, only_stale: true, since: None })?;
+                analysis::run_motion(job, cfg, db_path, &Params::default(), vec![e.clone()], &MotionOpts { scope: Scope::All, limit: None, only_stale: true, since: None, keep_done: false })?;
             }
             "detect" => {
                 let model = detect::model_status(cfg)?;

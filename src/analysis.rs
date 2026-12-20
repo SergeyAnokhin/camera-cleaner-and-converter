@@ -11,9 +11,10 @@
 
 use crate::config::Config;
 use crate::indexer::DENSE_CLIPS;
-use crate::motion::{self, analyze_file, AnErr, Chooser, MaskAcc, Metrics, Params, Selected, Zones, MH, MW};
+use crate::motion::{self, analyze_file_opts, AnErr, Chooser, MaskAcc, Metrics, Params, Selected, Zones, FH, FW, GH, GW, MH, MW};
 use crate::profiles;
-use crate::stage::{share_alive, wait_for_share, StageJob, Unit};
+use crate::providers::b64;
+use crate::stage::{share_alive, shrink_rgb, wait_for_share, LiveShot, StageJob, Unit, SHOT_H, SHOT_W};
 use crate::{db, sys};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -405,6 +406,9 @@ fn run_profile(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, p: &Params, ep
                     let Ok(conn) = db::open(db_path) else { return };
                     let choose = |_: u8| open.clone();
                     loop {
+                        if !job.wait_while_paused(&|| false) {
+                            return;
+                        }
                         let i = next.fetch_add(1, Ordering::SeqCst);
                         if i >= tasks.len() || job.cancelled() {
                             return;
@@ -419,6 +423,7 @@ fn run_profile(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, p: &Params, ep
                             Err(AnErr::Failed(msg)) => job.tick(t.unit, false, Some(format!("{}: {msg}", t.path))),
                             Ok(m) => {
                                 st.acc.lock().unwrap().add(&m);
+                                live_clip(job, e, &t.path, 0, &m, "profile", None);
                                 job.timed(t0.elapsed().as_micros() as u64);
                                 job.tick(t.unit, true, None);
                             }
@@ -473,8 +478,10 @@ fn analyze_with_share_wait(job: &StageJob, root: &Path, ffmpeg: &str, clip: &Pat
 #[allow(clippy::too_many_arguments)]
 fn analyze_attempts(job: &StageJob, root: &Path, ffmpeg: &str, clip: &Path, p: &Params, choose: Chooser, profile: bool, attempts: u32) -> Result<Metrics, AnErr> {
     let mut failures = 0;
+    // One picture per interval, and only for a viewer: the frame of the peak is copied out of this clip.
+    let keep = job.live.want_frame();
     loop {
-        match analyze_file(ffmpeg, clip, p, choose, profile, &|| job.cancelled()) {
+        match analyze_file_opts(ffmpeg, clip, p, choose, profile, keep, &|| job.cancelled()) {
             Ok(m) => return Ok(m),
             Err(AnErr::Cancelled) => return Err(AnErr::Cancelled),
             Err(AnErr::Failed(msg)) => {
@@ -492,6 +499,103 @@ fn analyze_attempts(job: &StageJob, root: &Path, ffmpeg: &str, clip: &Path, p: &
             }
         }
     }
+}
+
+// ---------------------------------------------------------------- live view
+
+fn rd1(x: f32) -> String {
+    format!("{x:.1}").replace('.', ",")
+}
+
+/// Short name of a clip for the ticker: the last two parts of its path.
+pub(crate) fn clip_tail(path: &str) -> String {
+    let mut parts: Vec<&str> = path.rsplit(['/', '\\']).take(2).collect();
+    parts.reverse();
+    parts.join("/")
+}
+
+/// 32x18 cells, how much of each is hidden by the noise mask (0..255).
+fn cells_from_selected(sel: &Selected) -> Vec<u8> {
+    let (cw, ch) = (FW / GW, FH / GH);
+    let mut out = vec![0u8; GW * GH];
+    for gy in 0..GH {
+        for gx in 0..GW {
+            let mut hidden = 0usize;
+            for y in gy * ch..(gy + 1) * ch {
+                for x in gx * cw..(gx + 1) * cw {
+                    hidden += (sel.outside[y * FW + x] == 0) as usize;
+                }
+            }
+            out[gy * GW + gx] = (hidden * 255 / (cw * ch)) as u8;
+        }
+    }
+    out
+}
+
+/// 160x90 cells of 0/1 (kept moving) reduced to 32x18 (share of moving cells, 0..255).
+fn cells_from_moving(cells: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; GW * GH];
+    if cells.len() < MW * MH {
+        return out;
+    }
+    let (bw, bh) = (MW / GW, MH / GH);
+    for gy in 0..GH {
+        for gx in 0..GW {
+            let mut n = 0usize;
+            for y in gy * bh..(gy + 1) * bh {
+                for x in gx * bw..(gx + 1) * bw {
+                    n += cells[y * MW + x] as usize;
+                }
+            }
+            out[gy * GW + gx] = (n * 255 / (bw * bh)) as u8;
+        }
+    }
+    out
+}
+
+/// What a finished clip adds to the live view: a ticker line always, a picture when one was copied.
+fn live_clip(job: &StageJob, e: &EpochInfo, path: &str, ts: i64, m: &Metrics, kind: &str, sel: Option<&Selected>) {
+    let moving = m.blob_max >= 0.01 || m.m_out_max >= 0.02;
+    let night = m.phase == 1;
+    let (cls, verdict, note) = if kind == "profile" {
+        let n = m.moving_cells.iter().filter(|c| **c != 0).count();
+        ("info", "ШУМ", format!("профиль: клеток шума {n}"))
+    } else if m.pairs == 0 {
+        ("info", "НЕТ КАДРОВ", "кадров для сравнения нет".to_string())
+    } else if moving {
+        ("motion", "ДВИЖЕНИЕ", format!("вне маски {} % кадра, пятно {} %, пик на {} с{}", rd1(m.m_out_max * 100.0), rd1(m.blob_max * 100.0), m.peak.round() as i64, if m.hit_pairs <= 1 { " (всплеск в одном кадре)" } else { "" }))
+    } else {
+        ("quiet", "ТИХО", format!("вне маски {} %", rd1(m.m_out_max * 100.0)))
+    };
+    let tags = format!("{}{}", if night { " 🌙" } else { "" }, if m.flashes > 0 { " ⚡" } else { "" });
+    job.live.event(cls, format!("{} · {} · {note}{tags}", e.camera, clip_tail(path)));
+    // A picture only for a clip that kept its frame, and when the screen's pace allows (calm clips are rarer).
+    if m.shot.is_empty() || !job.live.take_slot(cls != "quiet") {
+        return;
+    }
+    let mask = match (kind, sel) {
+        ("profile", _) => cells_from_moving(&m.moving_cells),
+        (_, Some(s)) => cells_from_selected(s),
+        _ => vec![0u8; GW * GH],
+    };
+    job.live.shot(LiveShot {
+        kind: kind.into(),
+        camera: e.camera.clone(),
+        epoch: e.label(),
+        epoch_id: e.id,
+        clip: path.into(),
+        ts,
+        w: SHOT_W as u32,
+        h: SHOT_H as u32,
+        img: b64(&shrink_rgb(&m.shot, FW, FH, SHOT_W, SHOT_H)),
+        map: if kind == "profile" { String::new() } else { b64(&m.peak_map) },
+        mask: b64(&mask),
+        boxes: Vec::new(),
+        verdict: format!("{verdict}{tags}"),
+        cls: cls.into(),
+        note,
+        ..Default::default()
+    });
 }
 
 // ---------------------------------------------------------------- motion stage
@@ -513,10 +617,12 @@ impl Scope {
     }
 }
 
+/// `?7 = 1` ("continue with the new zones"): a clip with a result of ANY hash counts as done, so only
+/// clips never looked at are taken; the older results stay (stale) until the epoch is recomputed.
 const PENDING_SQL: &str = "SELECT f.path, f.ts, f.size FROM files f
      LEFT JOIN rollup r ON r.camera_id=f.camera_id AND r.day=f.ts/86400 AND r.hour=(f.ts%86400)/3600
      WHERE f.camera_id=?1 AND f.missing=0 AND f.ts>=?2 AND f.ts<?3 AND (?5=0 OR r.clips>=?6)
-       AND NOT EXISTS (SELECT 1 FROM motion m WHERE m.camera_id=f.camera_id AND m.path=f.path AND m.hash=?4)
+       AND NOT EXISTS (SELECT 1 FROM motion m WHERE m.camera_id=f.camera_id AND m.path=f.path AND (?7=1 OR m.hash=?4))
      ORDER BY (r.clips>=?6) DESC, f.ts";
 
 /// Clips of the epoch whose motion result was computed with other masks, zones or parameters.
@@ -530,11 +636,23 @@ pub fn stale_rows(conn: &Connection, e: &EpochInfo, hash: &str) -> rusqlite::Res
     v
 }
 
+/// What the zone editor on the live monitor tells after a save: how many clips of the epoch have a
+/// motion result made with the zones as they are now, and how many only with older ones (stale).
+pub fn zones_state(conn: &Connection, epoch_id: i64) -> rusqlite::Result<Value> {
+    let Some(e) = role_epochs(conn, Some(&[epoch_id]))?.into_iter().next() else {
+        return Ok(json!({ "analysed": false }));
+    };
+    let ctx = EpochCtx::load(conn, &e.method.mp(), &e)?;
+    let (t0, t1) = e.ts_range();
+    let count = |cmp: &str| conn.query_row(&format!("SELECT count(*) FROM motion WHERE camera_id=?1 AND ts>=?2 AND ts<?3 AND hash{cmp}?4"), params![e.camera_id, t0, t1, ctx.hash], |r| r.get::<_, i64>(0));
+    Ok(json!({ "analysed": true, "epoch": e.label(), "camera_id": e.camera_id, "role": e.role, "current": count("=")?, "stale": count("<>")?, "zones": serde_json::from_str::<Value>(&e.zones).unwrap_or(json!([])) }))
+}
+
 /// Clips of the epoch that have no result under the current hash, hot hours first.
-fn pending(conn: &Connection, e: &EpochInfo, hash: &str, scope: Scope) -> rusqlite::Result<Vec<(String, i64, i64)>> {
+fn pending(conn: &Connection, e: &EpochInfo, hash: &str, scope: Scope, keep_done: bool) -> rusqlite::Result<Vec<(String, i64, i64)>> {
     let (t0, t1) = e.ts_range();
     let mut st = conn.prepare(PENDING_SQL)?;
-    let v = st.query_map(params![e.camera_id, t0, t1, hash, (scope == Scope::Dense) as i64, DENSE_CLIPS], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>();
+    let v = st.query_map(params![e.camera_id, t0, t1, hash, (scope == Scope::Dense) as i64, DENSE_CLIPS, keep_done as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>();
     v
 }
 
@@ -568,6 +686,10 @@ pub struct MotionOpts {
     pub only_stale: bool,
     /// Monthly mode: only clips from these days on (camera id -> first day); other cameras are left out.
     pub since: Option<std::collections::HashMap<i64, i64>>,
+    /// "Continue" after the zones were edited mid-run: take only clips that have no result at all
+    /// (results made with the old zones stay as they are, marked stale). `false` = recompute every
+    /// clip that has no result under the current zones, i.e. the whole edited epoch.
+    pub keep_done: bool,
 }
 
 pub fn start_motion(job: Arc<StageJob>, cfg: Config, db_path: PathBuf, epoch_ids: Option<Vec<i64>>, opts: MotionOpts) -> Result<(), String> {
@@ -627,7 +749,7 @@ pub(crate) fn run_motion(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, p: &
     let mut total = 0u64;
     for (ui, e) in epochs.iter().enumerate() {
         let ctx = Arc::new(EpochCtx::load(&conn, &e.method.mp(), e).map_err(e2s)?);
-        let mut list = if opts.only_stale { stale_rows(&conn, e, &ctx.hash).map_err(e2s)? } else { pending(&conn, e, &ctx.hash, opts.scope).map_err(e2s)? };
+        let mut list = if opts.only_stale { stale_rows(&conn, e, &ctx.hash).map_err(e2s)? } else { pending(&conn, e, &ctx.hash, opts.scope, opts.keep_done).map_err(e2s)? };
         if let Some(k) = opts.limit {
             list = densest_run(list, k);
         }
@@ -662,6 +784,9 @@ pub(crate) fn run_motion(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, p: &
                 s.spawn(|| {
                     let Ok(conn) = db::open(db_path) else { return };
                     loop {
+                        if !job.wait_while_paused(&|| false) {
+                            return;
+                        }
                         let i = next.fetch_add(1, Ordering::SeqCst);
                         if i >= list.len() || job.cancelled() {
                             return;
@@ -688,6 +813,7 @@ pub(crate) fn run_motion(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, p: &
                             Ok(m) => {
                                 let state = if m.pairs == 0 { 3 } else { 1 };
                                 let r = save_row(&conn, e, &ctx.hash, path, *ts, *size, state, Some(&m), "");
+                                live_clip(job, e, path, *ts, &m, "motion", Some(&ctx.choose(day, m.phase)));
                                 job.timed(t0.elapsed().as_micros() as u64);
                                 job.tick(ui, r.is_ok(), r.err().map(|x| format!("база данных: {x}")));
                             }
@@ -791,13 +917,155 @@ pub fn overview(conn: &Connection) -> rusqlite::Result<Value> {
     Ok(json!({ "epochs": out, "profile_secs": prof_secs, "motion_secs": motion_secs, "dense_clips": DENSE_CLIPS, "method": motion::METHOD, "sample_clips": p.sample_clips }))
 }
 
+// ---------------------------------------------------------------- the whole chain
+
+/// "All in order": profile, motion, people and animals, blocks for the chosen epochs, one run, one progress.
+#[derive(Clone, Debug)]
+pub struct ChainOpts {
+    pub scope: Scope,
+    pub limit: Option<usize>,
+    pub samples: bool,
+    /// What the screen computed before the start: seconds per step, for the total forecast (kept as is).
+    pub plan: Value,
+    /// See `MotionOpts::keep_done`.
+    pub keep_done: bool,
+}
+
+pub fn start_chain(job: Arc<StageJob>, cfg: Config, db_path: PathBuf, epoch_ids: Option<Vec<i64>>, opts: ChainOpts) -> Result<(), String> {
+    check_ready(&cfg)?;
+    let conn = db::open(&db_path).map_err(|e| e.to_string())?;
+    let mut epochs: Vec<EpochInfo> = role_epochs(&conn, epoch_ids.as_deref()).map_err(|e| e.to_string())?.into_iter().filter(|e| needs_analysis(&e.role)).collect();
+    if epochs.is_empty() {
+        return Err("Нет эпох с ролью (кроме «Тест»): выберите роли на экране «Эпохи»".into());
+    }
+    sort_hottest(&conn, &mut epochs)?;
+    let units = units_of(&epochs);
+    job.begin("chain", cfg.resources.workers.clamp(1, 8), 0, units)?;
+    job.set_extra(serde_json::json!({ "plan": opts.plan, "steps": CHAIN_STEPS.iter().map(|s| s.1).collect::<Vec<_>>() }));
+    std::thread::spawn(move || {
+        if cfg.resources.prevent_sleep {
+            sys::keep_awake(true);
+        }
+        let r = run_chain(&job, &cfg, &db_path, epochs, &opts);
+        sys::keep_awake(false);
+        job.end(r);
+    });
+    Ok(())
+}
+
+/// (key, label) of the chain's steps; the screen shows the same list.
+pub const CHAIN_STEPS: [(&str, &str); 4] = [("profile", "профиль"), ("motion", "движение"), ("detect", "люди и звери"), ("blocks", "блоки")];
+
+fn units_of(epochs: &[EpochInfo]) -> Vec<Unit> {
+    epochs.iter().map(|e| Unit { name: e.label(), id: e.id, state: "queued".into(), ..Default::default() }).collect()
+}
+
+fn sort_hottest(conn: &Connection, epochs: &mut [EpochInfo]) -> Result<(), String> {
+    let mut heat: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    for e in epochs.iter() {
+        let b: i64 = conn
+            .query_row("SELECT coalesce(sum(bytes),0) FROM rollup WHERE camera_id=?1 AND day BETWEEN ?2 AND ?3 AND clips>=?4", params![e.camera_id, e.start, e.end, DENSE_CLIPS], |r| r.get(0))
+            .map_err(|x| x.to_string())?;
+        heat.insert(e.id, b);
+    }
+    epochs.sort_by_key(|e| std::cmp::Reverse(heat.get(&e.id).copied().unwrap_or(0)));
+    Ok(())
+}
+
+fn run_chain(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, epochs: Vec<EpochInfo>, opts: &ChainOpts) -> Result<(), String> {
+    let e2s = |x: rusqlite::Error| x.to_string();
+    let p = Params::default();
+    let ids: Vec<i64> = epochs.iter().map(|e| e.id).collect();
+    let n = CHAIN_STEPS.len();
+    let label = |i: usize| format!("{}/{} · {}", i + 1, n, CHAIN_STEPS[i].1);
+
+    // 1. profile (the pin moves to the epoch's real end, like the button does)
+    {
+        let conn = db::open(db_path).map_err(e2s)?;
+        let mut eps = epochs.clone();
+        for e in eps.iter_mut() {
+            e.pend = e.end;
+            db::kv_set(&conn, &format!("prof_end:{}", e.id), &e.end.to_string()).map_err(e2s)?;
+        }
+        job.restep(&label(0), units_of(&eps));
+        run_profile(job, cfg, db_path, &p, &eps)?;
+    }
+    if job.cancelled() {
+        return Ok(());
+    }
+
+    // 2. motion: epochs that now have a profile
+    let conn = db::open(db_path).map_err(e2s)?;
+    let mut with_motion: Vec<EpochInfo> = Vec::new();
+    for e in role_epochs(&conn, Some(&ids)).map_err(e2s)?.into_iter().filter(|e| needs_analysis(&e.role)) {
+        let ctx = EpochCtx::load(&conn, &e.method.mp(), &e).map_err(e2s)?;
+        if ctx.has_profile {
+            with_motion.push(e);
+        } else {
+            job.note(format!("{}: профиль не построился — движение пропущено", e.label()));
+        }
+    }
+    sort_hottest(&conn, &mut with_motion)?;
+    job.restep(&label(1), units_of(&with_motion));
+    if !with_motion.is_empty() {
+        run_motion(job, cfg, db_path, &p, with_motion.clone(), &MotionOpts { scope: opts.scope, limit: opts.limit, only_stale: false, since: None, keep_done: opts.keep_done })?;
+    }
+    if job.cancelled() {
+        return Ok(());
+    }
+
+    // 3. people and animals: epochs that want a detector and have motion results
+    match crate::detect::model_status(cfg) {
+        Err(msg) => {
+            job.restep(&label(2), Vec::new());
+            job.note(format!("Люди и звери пропущены: {msg}"));
+        }
+        Ok(model_id) => {
+            db::kv_set(&conn, "detect_model_id", &model_id).map_err(e2s)?;
+            let mut eps: Vec<EpochInfo> = Vec::new();
+            for e in role_epochs(&conn, Some(&ids)).map_err(e2s)?.into_iter().filter(|e| crate::detect::wants_detect(&e.role)) {
+                let ctx = EpochCtx::load(&conn, &e.method.mp(), &e).map_err(e2s)?;
+                let have: i64 = conn.query_row("SELECT count(*) FROM motion WHERE epoch_id=?1 AND hash=?2 AND state=1", params![e.id, ctx.hash], |r| r.get(0)).map_err(e2s)?;
+                if have > 0 {
+                    eps.push(e);
+                } else {
+                    job.note(format!("{}: нет движения — детектор пропущен", e.label()));
+                }
+            }
+            sort_hottest(&conn, &mut eps)?;
+            job.restep(&label(2), units_of(&eps));
+            if !eps.is_empty() {
+                crate::detect::run_detect(job, cfg, db_path, &model_id, eps, &crate::detect::DetOpts { limit: opts.limit, samples: opts.samples, only_stale: false, since: None })?;
+            }
+        }
+    }
+    if job.cancelled() {
+        return Ok(());
+    }
+
+    // 4. blocks for the cameras of these epochs
+    job.restep(&label(3), vec![Unit { name: "сборка блоков".into(), state: "working".into(), ..Default::default() }]);
+    job.add_todo(1);
+    let mut cams: Vec<i64> = epochs.iter().map(|e| e.camera_id).collect();
+    cams.sort_unstable();
+    cams.dedup();
+    let mut conn2 = db::open(db_path).map_err(e2s)?;
+    let r = crate::blocks::build(&mut conn2, Some(&cams))?;
+    job.tick(0, true, Some(format!("блоков: {}, клипов: {}", r["blocks"], r["clips"])));
+    job.unit(0, |u| {
+        u.state = "done".into();
+        u.total = 1;
+    });
+    Ok(())
+}
+
 // ---------------------------------------------------------------- CLI
 
 pub fn run_blocking(cfg: &Config, db_path: &Path, what: &str, scope: Scope, limit: Option<usize>) -> Result<(), String> {
     let job = Arc::new(StageJob::default());
     match what {
         "profile" => start_profile(job.clone(), cfg.clone(), db_path.to_path_buf(), None)?,
-        _ => start_motion(job.clone(), cfg.clone(), db_path.to_path_buf(), None, MotionOpts { scope, limit, only_stale: false, since: None })?,
+        _ => start_motion(job.clone(), cfg.clone(), db_path.to_path_buf(), None, MotionOpts { scope, limit, only_stale: false, since: None, keep_done: false })?,
     }
     loop {
         std::thread::sleep(Duration::from_secs(5));
@@ -841,6 +1109,75 @@ mod tests {
         assert_eq!(t.len(), 10);
         assert_eq!(t[0].0, "c40");
         assert_eq!(t[9].0, "c49");
+    }
+
+    /// A run that died after two of four clips: the next run takes only the other two and the
+    /// results written before the break stay as they were.
+    #[test]
+    fn a_broken_run_continues_with_the_rest_only() {
+        let dir = std::env::temp_dir().join(format!("camclean-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = db::open(&dir.join("t.db")).unwrap();
+        conn.execute("INSERT INTO cameras(id,name) VALUES(1,'cam')", []).unwrap();
+        let day = 20000i64;
+        for i in 0..4i64 {
+            conn.execute("INSERT INTO files(camera_id,path,top,size,ts,ts_src,seen_run) VALUES(1,?1,'',100000,?2,0,1)", params![format!("a/{i}.mp4"), day * 86400 + i * 60]).unwrap();
+        }
+        let e = EpochInfo { id: 7, camera_id: 1, camera: "cam".into(), name: "e".into(), role: "garden".into(), zones: "[]".into(), start: day, end: day, method: Default::default(), mver: 0, pend: day, from_day: day };
+        let first = pending(&conn, &e, "h1", Scope::All, false).unwrap();
+        assert_eq!(first.len(), 4);
+        // the run "died" after the first two clips
+        for (path, ts, size) in first.iter().take(2) {
+            save_row(&conn, &e, "h1", path, *ts, *size, 1, Some(&Metrics { pairs: 3, frames: 4, ..Default::default() }), "").unwrap();
+        }
+        let again = pending(&conn, &e, "h1", Scope::All, false).unwrap();
+        assert_eq!(again.len(), 2, "only what is not done");
+        assert!(again.iter().all(|c| first[2..].contains(c)));
+        let saved: i64 = conn.query_row("SELECT count(*) FROM motion WHERE hash='h1' AND state=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(saved, 2, "nothing written before the break is lost");
+        // after the rest is done there is nothing left
+        for (path, ts, size) in again.iter() {
+            save_row(&conn, &e, "h1", path, *ts, *size, 1, Some(&Metrics { pairs: 3, frames: 4, ..Default::default() }), "").unwrap();
+        }
+        assert!(pending(&conn, &e, "h1", Scope::All, false).unwrap().is_empty());
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Zones edited mid-run: "continue" takes only clips never looked at (the old results stay, stale);
+    /// "redo" takes every clip that has no result under the new zones, the whole epoch.
+    #[test]
+    fn after_a_zone_edit_continue_keeps_old_results_and_redo_recomputes_them() {
+        let dir = std::env::temp_dir().join(format!("camclean-zedit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = db::open(&dir.join("t.db")).unwrap();
+        conn.execute("INSERT INTO cameras(id,name) VALUES(1,'cam')", []).unwrap();
+        let day = 20000i64;
+        for i in 0..4i64 {
+            conn.execute("INSERT INTO files(camera_id,path,top,size,ts,ts_src,seen_run) VALUES(1,?1,'',100000,?2,0,1)", params![format!("a/{i}.mp4"), day * 86400 + i * 60]).unwrap();
+        }
+        let e = EpochInfo { id: 7, camera_id: 1, camera: "cam".into(), name: "e".into(), role: "garden".into(), zones: "[]".into(), start: day, end: day, method: Default::default(), mver: 0, pend: day, from_day: day };
+        // two clips were analysed with the old zones (hash "old")
+        for (path, ts, size) in pending(&conn, &e, "old", Scope::All, false).unwrap().iter().take(2) {
+            save_row(&conn, &e, "old", path, *ts, *size, 1, Some(&Metrics { pairs: 3, frames: 4, ..Default::default() }), "").unwrap();
+        }
+        // the zones changed: the hash is now "new"
+        let redo = pending(&conn, &e, "new", Scope::All, false).unwrap();
+        assert_eq!(redo.len(), 4, "redo: the clips done with the old zones count as not done");
+        let cont = pending(&conn, &e, "new", Scope::All, true).unwrap();
+        assert_eq!(cont.len(), 2, "continue: only the clips nobody looked at");
+        assert!(cont.iter().all(|c| c.0 == "a/2.mp4" || c.0 == "a/3.mp4"));
+        // continuing writes the new hash for those two; the first two stay stale
+        for (path, ts, size) in cont.iter() {
+            save_row(&conn, &e, "new", path, *ts, *size, 1, Some(&Metrics { pairs: 3, frames: 4, ..Default::default() }), "").unwrap();
+        }
+        assert_eq!(stale_rows(&conn, &e, "new").unwrap().len(), 2, "the old results are reported as stale, not lost");
+        assert_eq!(pending(&conn, &e, "new", Scope::All, true).unwrap().len(), 0);
+        assert_eq!(pending(&conn, &e, "new", Scope::All, false).unwrap().len(), 2, "a later redo takes exactly the stale two");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -25,7 +25,8 @@ use crate::analysis::{self, EpochCtx, EpochInfo};
 use crate::config::Config;
 use crate::indexer::DENSE_CLIPS;
 use crate::motion::{self, AnErr, Params as MParams, Selected};
-use crate::stage::{share_alive, wait_for_share, StageJob, Unit};
+use crate::providers::b64;
+use crate::stage::{share_alive, shrink_rgb, wait_for_share, LiveBox, LiveShot, StageJob, Unit, SHOT_H, SHOT_W};
 use crate::yolo::{self, Det};
 use crate::{db, sys};
 use rusqlite::{params, Connection};
@@ -165,7 +166,12 @@ impl Cut {
 }
 
 /// Decodes the frames of `cut` as RGB 640x360. Fewer than asked is fine (short or damaged clip).
+/// A clip with the camera's empty second track is read from a repaired temporary copy (see `mp4fix`).
 pub fn grab_frames(ffmpeg: &str, clip: &Path, cut: Cut, cancel: &dyn Fn() -> bool) -> Result<Vec<Vec<u8>>, AnErr> {
+    crate::mp4fix::with_repair(clip, |c| grab_frames_at(ffmpeg, c, cut, cancel))
+}
+
+fn grab_frames_at(ffmpeg: &str, clip: &Path, cut: Cut, cancel: &dyn Fn() -> bool) -> Result<Vec<Vec<u8>>, AnErr> {
     let (start, fps, n) = match cut {
         Cut::Window { start, n } => (start, "1".to_string(), n),
         Cut::Spread { start, step, n } => (start, format!("1/{step:.0}"), n),
@@ -1016,6 +1022,9 @@ pub(crate) fn run_detect(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, mode
                         }
                     };
                     loop {
+                        if !job.wait_while_paused(&|| false) {
+                            return;
+                        }
                         let i = next.fetch_add(1, Ordering::SeqCst);
                         if i >= list.len() || job.cancelled() {
                             return;
@@ -1052,6 +1061,7 @@ pub(crate) fn run_detect(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, mode
                         match analyse_frames(&mut model, &frames, &times, centre, t.mode == 0, &sel, t.night, &e.role, t.blob, &mp, &dp) {
                             Ok(out) => {
                                 let r = save(&conn, e, t, hash, model_id, 1, t0.elapsed().as_millis() as i64, Some(&out), "", &dp);
+                                live_clip(job, e, t, &out, &frames, &times, centre);
                                 job.timed(t0.elapsed().as_micros() as u64);
                                 job.tick(ui, r.is_ok(), r.err().map(|x| format!("база данных: {x}")));
                             }
@@ -1084,6 +1094,45 @@ pub(crate) fn run_detect(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, mode
     let stopped = job.cancelled();
     conn.execute("UPDATE runs SET finished=?1, state=?2 WHERE id=?3", params![db::now(), if stopped { "stopped" } else { "done" }, run_id]).map_err(e2s)?;
     Ok(())
+}
+
+/// What a judged clip adds to the live view: a ticker line, and (for a viewer, not too often) the picture with its boxes.
+fn live_clip(job: &StageJob, e: &EpochInfo, t: &Task, out: &ClipOut, frames: &[Vec<u8>], times: &[f64], centre: usize) {
+    let (cls, ru) = match out.judged.verdict {
+        "person" => ("person", "ЧЕЛОВЕК"),
+        "animal" => ("animal", "ЗВЕРЬ"),
+        "bird" => ("bird", "ПТИЦА"),
+        "unsure" => ("unsure", "СПОРНО"),
+        _ => ("quiet", "ТИХО"),
+    };
+    let what = out.judged.best.as_ref().map(|b| format!(" · {} {}", b.cls, format!("{:.2}", b.conf).replace('.', ","))).unwrap_or_default();
+    let night = if t.night { " 🌙" } else { "" };
+    let text = format!("{} · {} · {ru}{what} · кадров {}{night}", e.camera, analysis::clip_tail(&t.path), out.frames);
+    job.live.event(cls, text.clone());
+    if frames.is_empty() || !job.live.take_slot(cls != "quiet") {
+        return;
+    }
+    // The frame with the best object; otherwise the frame around the motion peak.
+    let at = out.judged.best.as_ref().map(|b| b.t);
+    let fi = at.and_then(|tt| times.iter().position(|x| (*x - tt).abs() < 1e-6)).unwrap_or(centre).min(frames.len() - 1);
+    let tt = times.get(fi).copied().unwrap_or(0.0);
+    let boxes = out.rows.iter().filter(|c| (c.t - tt).abs() < 1e-6).take(8).map(|c| LiveBox { x0: c.det.x0, y0: c.det.y0, x1: c.det.x1, y1: c.det.y1, cls: c.det.cls.to_string(), conf: c.det.conf, counted: c.counted }).collect();
+    job.live.shot(LiveShot {
+        epoch_id: e.id,
+        kind: "detect".into(),
+        camera: e.camera.clone(),
+        epoch: e.label(),
+        clip: t.path.clone(),
+        ts: t.ts,
+        w: SHOT_W as u32,
+        h: SHOT_H as u32,
+        img: b64(&shrink_rgb(&frames[fi], yolo::FW, yolo::FH, SHOT_W, SHOT_H)),
+        boxes,
+        verdict: format!("{ru}{night}"),
+        cls: cls.into(),
+        note: text,
+        ..Default::default()
+    });
 }
 
 /// Grabs frames; when ffmpeg fails and the share is gone, waits for it and retries the same clip.

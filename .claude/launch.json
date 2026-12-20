@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "camclean",
+      "runtimeExecutable": "target/release/camclean.exe",
+      "runtimeArgs": ["serve"],
+      "port": 8737
+    }
+  ]
+}

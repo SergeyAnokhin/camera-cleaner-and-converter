@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use std::path::Path;
 
 /// Current schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE cameras (
@@ -80,7 +80,7 @@ CREATE TABLE epochs (
   name TEXT NOT NULL DEFAULT '',
   role TEXT NOT NULL DEFAULT '',          -- nursery | garden | coop | trap | room | blocked | test | street | other
   note TEXT NOT NULL DEFAULT '',
-  zones TEXT NOT NULL DEFAULT '[]',       -- JSON: [{kind: plausible|noise, points: [[x,y]..]}], relative 0..1
+  zones TEXT NOT NULL DEFAULT '[]',       -- JSON: [{kind: plausible|noise|clear, points: [[x,y]..]}], relative 0..1
   no_cloud INTEGER NOT NULL DEFAULT 0,    -- user ban on cloud AI (the nursery role bans it always)
   confirmed INTEGER NOT NULL DEFAULT 0,   -- the user confirmed this boundary
   origin TEXT NOT NULL DEFAULT 'auto',    -- first | auto | manual
@@ -483,6 +483,13 @@ CREATE INDEX ai_batch_items_clip ON ai_batch_items (camera_id, path);
 ALTER TABLE ai_requests ADD COLUMN batch_id INTEGER;
 ";
 
+/// Clips marked "unreadable" because of the camera's empty second track are now readable (`mp4fix`):
+/// forget those rows so the next run of the motion stage takes them again. A clip that is really broken
+/// fails again and gets its row back.
+const SCHEMA_V12: &str = "
+DELETE FROM motion WHERE state=2 AND err LIKE '%Invalid data found%';
+";
+
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -537,6 +544,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         }
         if v < 11 {
             conn.execute_batch(SCHEMA_V11)?;
+        }
+        if v < 12 {
+            conn.execute_batch(SCHEMA_V12)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
     })();

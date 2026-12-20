@@ -2,6 +2,7 @@
 //! previews made on the fly, quarantine.
 
 use crate::web::{bad, internal, with_db, ApiErr, ApiResult, Shared};
+use crate::resume::{self, RunSpec};
 use crate::{analysis, blocks, db, detect, epochs, findings, quarantine};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -22,6 +23,12 @@ pub fn routes() -> Router<Shared> {
         .route("/api/stage/profile/start", post(profile_start))
         .route("/api/stage/motion/start", post(motion_start))
         .route("/api/stage/detect/start", post(detect_start))
+        .route("/api/stage/chain/start", post(chain_start))
+        .route("/api/stage/pause", post(stage_pause))
+        .route("/api/stage/restart", post(stage_restart))
+        .route("/api/stage/live", get(stage_live))
+        .route("/api/stage/resume", get(resume_state).post(resume_go))
+        .route("/api/stage/resume/forget", post(resume_forget))
         .route("/api/findings", get(findings_list))
         .route("/api/block/{id}/mark-findings", post(block_mark_findings))
         .route("/api/stage/stop", post(stage_stop))
@@ -128,37 +135,147 @@ async fn apply_stop(State(app): State<Shared>) -> ApiResult {
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn profile_start(State(app): State<Shared>, body: Option<Json<Value>>) -> ApiResult {
-    busy_analysis(&app)?;
-    let ids = ids_of(&body, "epochs");
+fn spec_from(plan: &str, body: &Option<Json<Value>>) -> RunSpec {
+    let get = |k: &str| body.as_ref().and_then(|Json(v)| v.get(k));
+    RunSpec {
+        plan: plan.into(),
+        epochs: ids_of(body, "epochs"),
+        scope: get("scope").and_then(Value::as_str).unwrap_or("dense").into(),
+        limit: get("limit").and_then(Value::as_u64).filter(|n| *n > 0).map(|n| n as usize),
+        samples: get("samples").and_then(Value::as_bool).unwrap_or(true),
+        plan_secs: get("plan_secs").cloned().unwrap_or(Value::Null),
+        ..Default::default()
+    }
+}
+
+/// Starts the run described by `spec` (a button, or "continue") and keeps its state in the database.
+async fn start_spec(app: &Shared, mut spec: RunSpec) -> Result<(), ApiErr> {
+    busy_analysis(app)?;
     let (cfg, job) = (app.cfg.read().unwrap().clone(), app.sjob.clone());
     let db_path = PathBuf::from(&cfg.storage.db);
     db::open(&db_path).map_err(|e| bad(format!("База данных: {e}")))?;
-    tokio::task::spawn_blocking(move || analysis::start_profile(job, cfg, db_path, ids)).await.map_err(internal)?.map_err(bad)?;
+    let (s2, p2) = (spec.clone(), db_path.clone());
+    let job2 = job.clone();
+    tokio::task::spawn_blocking(move || {
+        let ids = s2.epochs.clone();
+        match s2.plan.as_str() {
+            "profile" => analysis::start_profile(job2, cfg, p2, ids),
+            "motion" => analysis::start_motion(job2, cfg, p2, ids, analysis::MotionOpts { scope: analysis::Scope::parse(&s2.scope), limit: s2.limit, only_stale: false, since: None, keep_done: s2.keep_done }),
+            "detect" => detect::start_detect(job2, cfg, p2, ids, detect::DetOpts { limit: s2.limit, samples: s2.samples, only_stale: false, since: None }),
+            "chain" => analysis::start_chain(job2, cfg, p2, ids, analysis::ChainOpts { scope: analysis::Scope::parse(&s2.scope), limit: s2.limit, samples: s2.samples, plan: s2.plan_secs.clone(), keep_done: s2.keep_done }),
+            other => Err(format!("Неизвестный этап «{other}»")),
+        }
+    })
+    .await
+    .map_err(internal)?
+    .map_err(bad)?;
+    spec.started = db::now();
+    spec.state = "running".into();
+    spec.updated = spec.started;
+    spec.keep_done = false; // a one-time choice of this start, not part of what is remembered
+    if let Ok(conn) = db::open(&db_path) {
+        let _ = resume::save(&conn, &spec);
+    }
+    resume::watch(job, db_path, spec);
+    Ok(())
+}
+
+async fn profile_start(State(app): State<Shared>, body: Option<Json<Value>>) -> ApiResult {
+    start_spec(&app, spec_from("profile", &body)).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn motion_start(State(app): State<Shared>, body: Option<Json<Value>>) -> ApiResult {
-    busy_analysis(&app)?;
-    let ids = ids_of(&body, "epochs");
-    let scope = analysis::Scope::parse(body.as_ref().and_then(|Json(v)| v.get("scope")).and_then(Value::as_str).unwrap_or("dense"));
-    let limit = body.as_ref().and_then(|Json(v)| v.get("limit")).and_then(Value::as_u64).filter(|n| *n > 0).map(|n| n as usize);
-    let (cfg, job) = (app.cfg.read().unwrap().clone(), app.sjob.clone());
-    let db_path = PathBuf::from(&cfg.storage.db);
-    db::open(&db_path).map_err(|e| bad(format!("База данных: {e}")))?;
-    tokio::task::spawn_blocking(move || analysis::start_motion(job, cfg, db_path, ids, analysis::MotionOpts { scope, limit, only_stale: false, since: None })).await.map_err(internal)?.map_err(bad)?;
+    start_spec(&app, spec_from("motion", &body)).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn detect_start(State(app): State<Shared>, body: Option<Json<Value>>) -> ApiResult {
-    busy_analysis(&app)?;
-    let ids = ids_of(&body, "epochs");
-    let limit = body.as_ref().and_then(|Json(v)| v.get("limit")).and_then(Value::as_u64).filter(|n| *n > 0).map(|n| n as usize);
-    let samples = body.as_ref().and_then(|Json(v)| v.get("samples")).and_then(Value::as_bool).unwrap_or(true);
-    let (cfg, job) = (app.cfg.read().unwrap().clone(), app.sjob.clone());
-    let db_path = PathBuf::from(&cfg.storage.db);
-    db::open(&db_path).map_err(|e| bad(format!("База данных: {e}")))?;
-    tokio::task::spawn_blocking(move || detect::start_detect(job, cfg, db_path, ids, detect::DetOpts { limit, samples, only_stale: false, since: None })).await.map_err(internal)?.map_err(bad)?;
+    start_spec(&app, spec_from("detect", &body)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn chain_start(State(app): State<Shared>, body: Option<Json<Value>>) -> ApiResult {
+    start_spec(&app, spec_from("chain", &body)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// The zones of an epoch were edited on the live monitor while the run was paused: stop the run and
+/// start the same one again, so the new zones are loaded (a run reads the zones once, at its start).
+/// `how = "continue"`: only clips never looked at get the new zones; results made with the old ones
+/// stay (marked stale) and can be recomputed later. `how = "redo"`: every clip without a result under
+/// the new zones is recomputed, i.e. the whole edited epoch, then the rest of the run.
+async fn stage_restart(State(app): State<Shared>, body: Option<Json<Value>>) -> ApiResult {
+    let how = body.as_ref().and_then(|Json(v)| v.get("how")).and_then(Value::as_str).unwrap_or("redo").to_string();
+    if how != "continue" && how != "redo" {
+        return Err(bad("how: continue или redo"));
+    }
+    let mut spec = with_db(&app, |conn| Ok(resume::load(conn))).await?.ok_or_else(|| bad("Нет запомненного запуска, который можно повторить"))?;
+    let snap = app.sjob.snapshot();
+    if snap.running && snap.kind != spec.plan {
+        return Err(bad("Идёт другая обработка: перезапуск после правки зон доступен только для этапов «Профиль», «Движение», «Люди и звери» и «Всё по порядку»"));
+    }
+    if snap.running {
+        app.sjob.stop();
+        // Workers drop the clip they hold (ffmpeg is killed) and leave; usually a few seconds.
+        for _ in 0..240 {
+            if !app.sjob.running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if app.sjob.running() {
+            return Err(bad("Запуск ещё останавливается: подождите несколько секунд и нажмите ещё раз"));
+        }
+    }
+    spec.keep_done = how == "continue";
+    start_spec(&app, spec).await?;
+    Ok(Json(json!({ "ok": true, "how": how })))
+}
+
+/// Pause: the workers finish the clip they hold, it is saved, and they wait. Continue = `on: false`.
+async fn stage_pause(State(app): State<Shared>, body: Option<Json<Value>>) -> ApiResult {
+    let on = body.as_ref().and_then(|Json(v)| v.get("on")).and_then(Value::as_bool).unwrap_or(true);
+    if !app.sjob.running() {
+        return Err(bad("Сейчас ничего не идёт"));
+    }
+    app.sjob.set_pause(on);
+    Ok(Json(json!({ "ok": true, "paused": on })))
+}
+
+/// What the screen shows while the job works: ticker lines, pictures, counters. Asking for it is what
+/// makes the job copy pictures at all (nobody asks, nothing is copied).
+async fn stage_live(State(app): State<Shared>, Query(q): Query<HashMap<String, String>>) -> ApiResult {
+    let since: u64 = q.get("since").and_then(|s| s.parse().ok()).unwrap_or(0);
+    app.sjob.live.viewed(q.get("slow").is_some_and(|s| s == "1"));
+    Ok(Json(app.sjob.live.snapshot(since)))
+}
+
+async fn resume_state(State(app): State<Shared>) -> ApiResult {
+    let running = app.sjob.running();
+    let spec = with_db(&app, |conn| Ok(resume::load(conn))).await?;
+    Ok(Json(match spec {
+        Some(s) => match resume::resumable(&s, running) {
+            Some(kind) => json!({ "available": true, "kind": kind, "spec": s }),
+            None => json!({ "available": false }),
+        },
+        None => json!({ "available": false }),
+    }))
+}
+
+async fn resume_go(State(app): State<Shared>) -> ApiResult {
+    let running = app.sjob.running();
+    let spec = with_db(&app, |conn| Ok(resume::load(conn))).await?;
+    let spec = spec.filter(|s| resume::resumable(s, running).is_some()).ok_or_else(|| bad("Нечего продолжать"))?;
+    start_spec(&app, spec).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn resume_forget(State(app): State<Shared>) -> ApiResult {
+    if app.sjob.running() {
+        return Err(bad("Сейчас идёт обработка: остановите её, потом можно забыть"));
+    }
+    with_db(&app, |conn| Ok(resume::forget(conn).is_ok())).await?;
     Ok(Json(json!({ "ok": true })))
 }
 

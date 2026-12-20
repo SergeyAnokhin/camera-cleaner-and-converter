@@ -673,7 +673,7 @@ function epochCard(e, cam) {
 
 // ---- one epoch: name, role, zones, start date
 let EP = null;
-const ZONE_KIND = { plausible: ["#2b9348", "здесь ходят люди или звери"], noise: ["#e8590c", "здесь только шум (листва, небо, блики)"] };
+const ZONE_KIND = { plausible: ["#2b9348", "здесь ходят люди или звери"], noise: ["#e8590c", "здесь только шум (листва, небо, блики)"], clear: ["#1c9bd8", "здесь не шум: снята авто-маска (правится на мониторе анализа)"] };
 
 async function pEpoch(arg) {
   const [idStr, sub] = arg.split("/");
@@ -1004,7 +1004,7 @@ document.addEventListener("click", async (e) => {
       case "zundo": EP.draft.pop(); zoneRedraw(); break;
       case "zcancel": EP.draft = []; zoneRedraw(); break;
       case "zdel": EP.zones.splice(Number(b.dataset.i), 1); EP.dirty = true; zoneRedraw(); break;
-      case "zkind": { const z = EP.zones[Number(b.dataset.i)]; z.kind = z.kind === "noise" ? "plausible" : "noise"; EP.dirty = true; zoneRedraw(); break; }
+      case "zkind": { const z = EP.zones[Number(b.dataset.i)]; z.kind = z.kind === "plausible" ? "noise" : "plausible"; EP.dirty = true; zoneRedraw(); break; }
       case "zai": await zoneAsk(); break;
       case "zaiaccept": if (EP.proposal) { if (EP.proposal.draft) EP.draftApplied = true; zaiFill(); EP.zones = EP.proposal.zones.map((z) => ({ kind: z.kind, points: z.points })); EP.proposal = null; EP.dirty = true; zoneRedraw(); } break;
       case "zaiadd": if (EP.proposal) { if (EP.proposal.draft) EP.draftApplied = true; zaiFill(); EP.zones.push(...EP.proposal.zones.map((z) => ({ kind: z.kind, points: z.points }))); EP.proposal = null; EP.dirty = true; zoneRedraw(); } break;

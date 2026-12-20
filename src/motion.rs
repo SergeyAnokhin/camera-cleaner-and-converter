@@ -99,8 +99,11 @@ pub fn is_night(sat: f32, bright: f32) -> bool {
 pub struct Zones {
     pub noise: Vec<bool>,
     pub plaus: Vec<bool>,
+    /// "Here is not noise": cells where the automatic mask is lifted (a noise zone still wins).
+    pub clear: Vec<bool>,
     pub has_plaus: bool,
     pub has_noise: bool,
+    pub has_clear: bool,
 }
 
 fn point_in(poly: &[[f64; 2]], x: f64, y: f64) -> bool {
@@ -118,16 +121,20 @@ fn point_in(poly: &[[f64; 2]], x: f64, y: f64) -> bool {
 
 /// `zones_json` is the epochs.zones column: `[{kind, points:[[x,y]..]}]`, coordinates 0..1.
 pub fn rasterize_zones(zones_json: &str) -> Zones {
-    let mut z = Zones { noise: vec![false; MW * MH], plaus: vec![false; MW * MH], ..Default::default() };
+    let mut z = Zones { noise: vec![false; MW * MH], plaus: vec![false; MW * MH], clear: vec![false; MW * MH], ..Default::default() };
     let Ok(Value::Array(list)) = serde_json::from_str::<Value>(zones_json) else { return z };
     for item in list {
         let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
         let Some(pts) = item.get("points").and_then(Value::as_array) else { continue };
         let poly: Vec<[f64; 2]> = pts.iter().filter_map(|p| Some([p.get(0)?.as_f64()?, p.get(1)?.as_f64()?])).collect();
-        if poly.len() < 3 || (kind != "noise" && kind != "plausible") {
+        if poly.len() < 3 || (kind != "noise" && kind != "plausible" && kind != "clear") {
             continue;
         }
-        let target = if kind == "noise" { &mut z.noise } else { &mut z.plaus };
+        let target = match kind {
+            "noise" => &mut z.noise,
+            "clear" => &mut z.clear,
+            _ => &mut z.plaus,
+        };
         for y in 0..MH {
             for x in 0..MW {
                 if point_in(&poly, (x as f64 + 0.5) / MW as f64, (y as f64 + 0.5) / MH as f64) {
@@ -135,10 +142,10 @@ pub fn rasterize_zones(zones_json: &str) -> Zones {
                 }
             }
         }
-        if kind == "noise" {
-            z.has_noise = true;
-        } else {
-            z.has_plaus = true;
+        match kind {
+            "noise" => z.has_noise = true,
+            "clear" => z.has_clear = true,
+            _ => z.has_plaus = true,
         }
     }
     z
@@ -186,15 +193,17 @@ impl Selected {
         let mut outside = vec![0u8; NPIX];
         let mut plaus = if zones.has_plaus { vec![0u8; NPIX] } else { Vec::new() };
         let (mut out_area, mut plaus_area, mut masked_cells) = (0usize, 0usize, 0usize);
+        // the automatic mask, minus the cells the user declared "not noise", plus the user's noise zones
+        let hidden = |c: usize| (mask.is_some_and(|m| m[c]) && !(zones.has_clear && zones.clear[c])) || (zones.has_noise && zones.noise[c]);
         for c in 0..MW * MH {
-            if mask.is_some_and(|m| m[c]) || (zones.has_noise && zones.noise[c]) {
+            if hidden(c) {
                 masked_cells += 1;
             }
         }
         for y in 0..FH {
             for x in 0..FW {
                 let c = (y / 2) * MW + x / 2;
-                let masked = mask.is_some_and(|m| m[c]) || (zones.has_noise && zones.noise[c]);
+                let masked = hidden(c);
                 if !masked {
                     outside[y * FW + x] = 1;
                     out_area += 1;
@@ -245,8 +254,16 @@ pub struct Metrics {
     pub zblob_max: Option<f32>,
     pub peak: f32,
     pub map: Vec<u8>,
+    /// 32x18, the pair at the motion peak only: how much of each cell changed outside the mask (0..255,
+    /// a quarter of the cell's pixels = 255). This is what the live view draws: `map` is averaged over the
+    /// whole clip and hides a short burst.
+    pub peak_map: Vec<u8>,
+    /// Frame pairs in which at least one cell counted as moving (1 = a single burst, not a lasting movement).
+    pub hit_pairs: u32,
     /// Profile mode only: mask cells (160x90) that kept moving in this clip, 0/1.
     pub moving_cells: Vec<u8>,
+    /// The frame at the motion peak (RGB 320x180), only when the live view asked for it; empty otherwise.
+    pub shot: Vec<u8>,
 }
 
 /// Picks the pixel selection once the first frame has told day from night.
@@ -277,8 +294,13 @@ pub struct ClipAcc<'a> {
     peak_val: f32,
     peak_idx: u32,
     hits: Vec<u16>,
+    peak_map: Vec<u8>,
+    hit_pairs: u32,
     cellpairs: Vec<u16>,
     cellcnt: Vec<u8>,
+    /// Copy the frame of the motion peak (for the live view); off by default: no cost.
+    keep: bool,
+    shot: Vec<u8>,
 }
 
 impl<'a> ClipAcc<'a> {
@@ -308,9 +330,19 @@ impl<'a> ClipAcc<'a> {
             peak_val: -1.0,
             peak_idx: 0,
             hits: vec![0; GW * GH],
+            peak_map: vec![0; GW * GH],
+            hit_pairs: 0,
             cellpairs: if profile { vec![0; MW * MH] } else { Vec::new() },
             cellcnt: if profile { vec![0; MW * MH] } else { Vec::new() },
+            keep: false,
+            shot: Vec::new(),
         }
+    }
+
+    /// Remember the frame at the motion peak (the first frame when nothing moved).
+    pub fn keep_frame(mut self) -> Self {
+        self.keep = true;
+        self
     }
 
     /// One RGB24 frame of FW x FH.
@@ -328,6 +360,10 @@ impl<'a> ClipAcc<'a> {
         }
         if self.have_prev {
             self.pair(mean, idx);
+        }
+        if self.keep && (idx == 0 || (self.peak_idx == idx && self.pairs > 0)) {
+            self.shot.clear();
+            self.shot.extend_from_slice(rgb);
         }
         std::mem::swap(&mut self.prev, &mut self.cur);
         self.prev_mean = mean;
@@ -378,12 +414,16 @@ impl<'a> ClipAcc<'a> {
         if m_out > self.peak_val {
             self.peak_val = m_out;
             self.peak_idx = idx;
+            for (o, &c) in self.peak_map.iter_mut().zip(cell_cnt.iter()) {
+                *o = (c as usize * 255 * 4 / (CELL * CELL)).min(255) as u8;
+            }
         }
         let need = (self.p.cell_hit * (CELL * CELL) as f32).max(3.0) as u16;
         let hit: Vec<bool> = cell_cnt.iter().map(|&c| c >= need).collect();
         for (h, &v) in self.hits.iter_mut().zip(&hit) {
             *h += v as u16;
         }
+        self.hit_pairs += hit.iter().any(|&v| v) as u32;
         self.blob_max = self.blob_max.max(largest_component(&hit, None) as f32 / (GW * GH) as f32);
         if has_plaus {
             self.zp_max = self.zp_max.max(ch_pl as f32 / sel.plaus_area.max(500) as f32);
@@ -434,7 +474,10 @@ impl<'a> ClipAcc<'a> {
             zblob_max: has_plaus.then_some(self.zblob_max),
             peak: self.peak_idx as f32 / self.p.fps.max(1) as f32,
             map: self.hits.iter().map(|&h| ((h as f32 / n) * 255.0).round().min(255.0) as u8).collect(),
+            peak_map: self.peak_map,
+            hit_pairs: self.hit_pairs,
             moving_cells,
+            shot: self.shot,
         })
     }
 }
@@ -591,7 +634,16 @@ fn read_frame(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<bool> {
 
 /// Decodes `clip` and feeds its frames to the accumulator.
 /// A broken tail does not matter as long as at least two frames arrived.
-pub fn analyze_file(ffmpeg: &str, clip: &Path, p: &Params, choose: Chooser, profile: bool, cancel: &dyn Fn() -> bool) -> Result<Metrics, AnErr> {
+///
+/// `keep_frame`: also return the frame at the motion peak in `Metrics::shot` (for the live view).
+///
+/// A clip whose header ffmpeg rejects because of the camera's empty second track is read from a repaired
+/// temporary copy (see `mp4fix`); the original is never changed.
+pub fn analyze_file_opts(ffmpeg: &str, clip: &Path, p: &Params, choose: Chooser, profile: bool, keep_frame: bool, cancel: &dyn Fn() -> bool) -> Result<Metrics, AnErr> {
+    crate::mp4fix::with_repair(clip, |c| analyze_path(ffmpeg, c, p, choose, profile, keep_frame, cancel))
+}
+
+fn analyze_path(ffmpeg: &str, clip: &Path, p: &Params, choose: Chooser, profile: bool, keep_frame: bool, cancel: &dyn Fn() -> bool) -> Result<Metrics, AnErr> {
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-nostdin", "-nostats", "-v", "error", "-i"]).arg(clip);
     cmd.args(["-an", "-sn", "-vf", &format!("fps={},scale={FW}:{FH}:flags=area", p.fps.max(1))]);
@@ -620,6 +672,9 @@ pub fn analyze_file(ffmpeg: &str, clip: &Path, p: &Params, choose: Chooser, prof
     };
 
     let mut acc = ClipAcc::new(p, choose, profile);
+    if keep_frame {
+        acc = acc.keep_frame();
+    }
     let mut buf = vec![0u8; NPIX * 3];
     let mut cancelled = false;
     loop {
@@ -730,6 +785,42 @@ mod tests {
     }
 
     #[test]
+    fn a_short_burst_is_visible_on_the_peak_map_though_the_clip_average_hides_it() {
+        let mut rng = Rng(11);
+        // 40 frames, a bright square in frame 20 only: two pairs of 39 see it
+        let mut frames: Vec<_> = (0..40).map(|_| frame(&mut rng, false, 100.0, &[])).collect();
+        frames[20] = frame(&mut rng, false, 100.0, &[(100, 60, 40)]);
+        let m = run(frames, &open, false);
+        let cell = 7 * GW + 11; // the square covers x 100..140, y 60..100 = cells 10..13 x 6..9
+        assert!(m.m_out_max > 0.01 && m.blob_max > 0.01);
+        assert!(m.map[cell] < 25, "averaged over the clip the burst is faint: {}", m.map[cell]);
+        assert!(m.peak_map[cell] >= 200, "at the peak the cell is plainly moving: {}", m.peak_map[cell]);
+        assert_eq!(m.peak_map[GW + 1], 0, "a quiet corner stays empty");
+        assert_eq!(m.hit_pairs, 2, "the burst lasts two pairs");
+    }
+
+    #[test]
+    fn the_live_view_gets_the_frame_of_the_peak_and_costs_nothing_otherwise() {
+        let mut rng = Rng(9);
+        // a quiet clip with one jump of a bright square at frame 7
+        let mut frames: Vec<_> = (0..12).map(|_| frame(&mut rng, false, 100.0, &[])).collect();
+        frames[7] = frame(&mut rng, false, 100.0, &[(100, 60, 40)]);
+        let p = Params::default();
+        let mut keep = ClipAcc::new(&p, &open, false).keep_frame();
+        let mut plain = ClipAcc::new(&p, &open, false);
+        for f in &frames {
+            keep.push(f);
+            plain.push(f);
+        }
+        let (k, q) = (keep.finish().unwrap(), plain.finish().unwrap());
+        assert!(q.shot.is_empty(), "no copy unless asked");
+        assert_eq!(k.shot.len(), NPIX * 3);
+        assert_eq!(k.peak, 7.0, "the square appears at second 7");
+        assert_eq!(k.shot, frames[7], "the copy is the frame of the peak");
+        assert_eq!(k.m_out_max, q.m_out_max, "keeping a frame changes no numbers");
+    }
+
+    #[test]
     fn infrared_switch_is_a_flash_and_not_motion() {
         let mut rng = Rng(3);
         let mut frames: Vec<_> = (0..6).map(|_| frame(&mut rng, false, 120.0, &[])).collect();
@@ -795,6 +886,31 @@ mod tests {
         let corner: Vec<_> = (0..12).map(|i| frame(&mut rng, false, 100.0, &[(5 + i * 3, 10, 30)])).collect();
         let m = run(corner, &|_| sel.clone(), false);
         assert!(m.m_out_max < 0.003, "motion in a noise zone is hidden: {}", m.m_out_max);
+    }
+
+    /// A "not noise" zone lifts the automatic mask where the user says people walk; outside it the mask stays,
+    /// and a noise zone drawn over it still wins.
+    #[test]
+    fn a_clear_zone_lifts_the_auto_mask_only_inside_itself() {
+        let mut mask = vec![false; MW * MH];
+        mask.iter_mut().for_each(|b| *b = true); // the profile hid the whole picture
+        let none = Zones { noise: vec![false; MW * MH], plaus: vec![false; MW * MH], ..Default::default() };
+        let all_hidden = Selected::build(Some(&mask), &none);
+        assert_eq!(all_hidden.out_area, 0);
+        let zones = rasterize_zones(r#"[{"kind":"clear","points":[[0,0.5],[1,0.5],[1,1],[0,1]]}]"#);
+        assert!(zones.has_clear && !zones.has_noise && !zones.has_plaus);
+        let sel = Arc::new(Selected::build(Some(&mask), &zones));
+        assert!(sel.cover > 0.4 && sel.cover < 0.6, "the upper half stays masked: {}", sel.cover);
+        let mut rng = Rng(9);
+        let low: Vec<_> = (0..12).map(|i| frame(&mut rng, false, 100.0, &[(100 + i * 6, 120, 30)])).collect();
+        let m = run(low, &|_| sel.clone(), false);
+        assert!(m.m_out_max > 0.01, "motion in the lifted part counts again: {}", m.m_out_max);
+        let high: Vec<_> = (0..12).map(|i| frame(&mut rng, false, 100.0, &[(100 + i * 6, 10, 30)])).collect();
+        let m = run(high, &|_| sel.clone(), false);
+        assert!(m.m_out_max < 0.003, "the rest is still masked: {}", m.m_out_max);
+        // a noise zone over the lifted part hides it again
+        let both = rasterize_zones(r#"[{"kind":"clear","points":[[0,0.5],[1,0.5],[1,1],[0,1]]},{"kind":"noise","points":[[0,0.5],[1,0.5],[1,1],[0,1]]}]"#);
+        assert_eq!(Selected::build(Some(&mask), &both).out_area, 0, "noise wins over clear");
     }
 
     #[test]

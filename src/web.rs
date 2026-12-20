@@ -118,6 +118,8 @@ pub fn router(app: Shared) -> Router {
         .route("/bridge.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/bridge.js")) }))
         .route("/app.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/app.js")) }))
         .route("/m2.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/m2.js")) }))
+        .route("/live.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/live.js")) }))
+        .route("/zedit.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/zedit.js")) }))
         .route("/m3.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/m3.js")) }))
         .route("/m4.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/m4.js")) }))
         .route("/m5.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/m5.js")) }))

@@ -6,7 +6,7 @@
 // Loaded before app.js; uses api, esc, int, fb, fday, toast, view, $, ROLES, ensureRoles, roleOf, frameUrl, gdLoad, GD_ZONE_ROLES, GD_ZONE_MIN_BYTES.
 
 const CF = { total: 0, skipped: new Set(), cur: null, gen: { running: false, stop: false, done: 0, todo: 0, err: "" }, asking: new Map() };
-const CF_KIND = { plausible: "#2b9348", noise: "#e8590c" };
+const CF_KIND = { plausible: "#2b9348", noise: "#e8590c", clear: "#1c9bd8" };
 
 // the queue of things that wait for a yes: boundaries first, then roles, then zones
 function cfQueue(S) {

@@ -73,7 +73,12 @@ fn run(ffmpeg: &str, args: &[String], input: Option<Vec<u8>>, limit: Duration, c
 }
 
 /// One RGB frame 1280x720 at second `t` (falls back to the first frame of the clip).
+/// A clip with the camera's empty second track is read from a repaired temporary copy (see `mp4fix`).
 pub fn grab_one(ffmpeg: &str, clip: &Path, t: f64, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, AnErr> {
+    crate::mp4fix::with_repair(clip, |c| grab_one_at(ffmpeg, c, t, cancel))
+}
+
+fn grab_one_at(ffmpeg: &str, clip: &Path, t: f64, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, AnErr> {
     let mut last = String::new();
     for seek in [t.max(0.0), 0.0] {
         let mut args: Vec<String> = ["-nostdin", "-nostats", "-v", "error"].iter().map(|s| s.to_string()).collect();

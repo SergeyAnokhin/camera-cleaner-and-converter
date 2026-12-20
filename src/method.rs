@@ -363,7 +363,8 @@ fn zones_text(z: &str) -> String {
     let list: Vec<Value> = serde_json::from_str(z).unwrap_or_default();
     let p = list.iter().filter(|x| x["kind"] == "plausible").count();
     let n = list.iter().filter(|x| x["kind"] == "noise").count();
-    format!("«ходят люди/звери»: {p}, «только шум»: {n}")
+    let c = list.iter().filter(|x| x["kind"] == "clear").count();
+    format!("«ходят люди/звери»: {p}, «только шум»: {n}{}", if c > 0 { format!(", «не шум» (снята авто-маска): {c}") } else { String::new() })
 }
 
 /// Differences between two states of an epoch: `[{key, label, from, to}]`.

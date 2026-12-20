@@ -85,9 +85,12 @@ async function hmPackages() { try { return (await api("/api/exchange/list")).pac
 async function pHome() {
   view.innerHTML = `<h2>🏠 Главная</h2><p class="muted">Читаю состояние программы…</p>`;
   const S = await gdLoad(true), G = gdCompute(S), pk = await hmPackages(), feed = await hmFeed();
+  let R = null;
+  try { R = await api("/api/stage/resume"); } catch (e) { /* optional */ }
   const rows = hmPhaseRows(G);
   view.innerHTML = `
     <h2>🏠 Главная</h2>
+    ${resumeCardHtml(R)}
     ${hmNextCard(G)}
     <div class="hm-phases">${rows.map((p, i) => `${i ? '<span class="hm-arr">→</span>' : ""}<${p.href ? `a href="${p.href}"` : "div"} class="hm-ph ${p.done ? "done" : ""} ${p.current ? "cur" : ""}">
       <i class="gd-ring hm-ring" style="--p:${p.total ? (100 * p.doneN) / p.total : 0}"><b>${p.done ? "✅" : p.ic}</b></i>
