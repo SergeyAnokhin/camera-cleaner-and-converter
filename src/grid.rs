@@ -96,6 +96,23 @@ pub fn grab_one(ffmpeg: &str, clip: &Path, t: f64, cancel: &dyn Fn() -> bool) ->
     Err(AnErr::Failed(last))
 }
 
+/// A JPEG file -> RGB, `w` pixels wide (height keeps the proportions); returns (pixels, height).
+pub fn decode_jpeg(ffmpeg: &str, file: &Path, w: usize) -> Result<(Vec<u8>, usize), String> {
+    let args: Vec<String> = ["-nostdin", "-nostats", "-v", "error", "-i", &file.display().to_string(), "-frames:v", "1", "-vf", &format!("scale={w}:-2:flags=area"), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    match run(ffmpeg, &args, None, Duration::from_secs(30), &|| false) {
+        Ok((b, _, _)) if b.len() >= w * 3 * 16 => {
+            let h = b.len() / (w * 3);
+            Ok((b[..w * h * 3].to_vec(), h))
+        }
+        Ok((_, _, tail)) => Err(format!("кадр не прочитан: {tail}")),
+        Err(AnErr::Failed(m)) => Err(m),
+        Err(AnErr::Cancelled) => Err("остановлено".into()),
+    }
+}
+
 /// RGB `w`x`h` -> JPEG (quality ≈ 85).
 pub fn encode_jpeg(ffmpeg: &str, rgb: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
     let args: Vec<String> = ["-nostdin", "-nostats", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{w}x{h}"), "-i", "pipe:0", "-frames:v", "1", "-q:v", "3", "-f", "mjpeg", "pipe:1"]

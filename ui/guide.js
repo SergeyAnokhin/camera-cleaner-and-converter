@@ -11,6 +11,10 @@ const gdMark = (k) => { try { localStorage.setItem("gd_" + k, "1"); } catch (e) 
 const gdSum = (a, f) => a.reduce((x, y) => x + (Number(f(y)) || 0), 0);
 const gdPage = (hash) => hash.replace(/^#\/?/, "").split("/")[0] || "overview";
 
+// roles where zones change the result, and the smallest epoch worth drawing them for (also used by readiness.js)
+const GD_ZONE_ROLES = ["garden", "coop", "trap", "street"];
+const GD_ZONE_MIN_BYTES = 1073741824;
+
 // ---------------------------------------------------------------- phases and steps
 const GD_PHASES = [
   { id: "A", ic: "🔌", name: "Подготовка", time: "≈ 20 мин", goal: "Программа узнаёт, где архив, и читает список файлов." },
@@ -42,7 +46,7 @@ const GD_STEPS = [
     ],
     warn: [], done: (S, O) => O.cameras.length > 0, note: (S, O) => (O.cameras.length ? `камер в индексе: ${O.cameras.length}` : "ещё не запускался") },
 
-  { id: "overview", ph: "A", ic: "🏠", t: "Посмотреть карту архива", time: "2 мин", route: "#/", opt: 1,
+  { id: "overview", ph: "A", ic: "🏠", t: "Посмотреть карту архива", time: "2 мин", route: "#/archive", opt: 1,
     why: "Где лежит объём и в каких часах клипов особенно много: там чаще всего пустые записи.",
     spots: [
       { sel: ".kpis", tx: "Сводка: объём, период, «плотные часы» (много клипов в час = статика или шторм ложных срабатываний)." },
@@ -89,6 +93,18 @@ const GD_STEPS = [
     warn: ["Дальше анализ идёт только по эпохам с ролью. Если пропустить роль, эпоха останется вне чистки."],
     done: (S) => { const C = ((S.ep && S.ep.cameras) || []).filter((c) => c.epochs > 0); return C.length > 0 && C.every((c) => c.with_role >= c.epochs); },
     note: (S) => { const C = (S.ep && S.ep.cameras) || []; return C.length ? `эпох с ролью ${gdSum(C, (c) => c.with_role)} из ${gdSum(C, (c) => c.epochs)}` : ""; } },
+
+  { id: "zones", ph: "B", ic: "🗺️", t: "Нарисовать зоны (сад, курятник, ловушки, улица)", time: "≈ 3 мин на эпоху", pages: ["epoch", "epochs"],
+    route: async () => "#/epochs", // normally the first epoch without zones comes from GD_ITEMS.zones
+    why: "Зоны показывают, где ходят люди и звери, а где только шум (листва, небо). Без них листва даёт ложное «движение». Касается эпох от 1 ГиБ с ролью сад, курятник, ловушки, улица.",
+    spots: [
+      { sel: "#zbox", tx: "Нарисуйте <b>зелёные</b> зоны там, где ходят люди и звери (дорожка, земля), и <b>оранжевые</b> там, где только шум (листва, небо, окно)." },
+      { sel: '[data-gd="flow"]', tx: "<b>💾 Сохранить и дальше →</b> сохраняет эпоху и сразу открывает следующую эпоху без зон, по всем камерам подряд. Когда зоны везде нарисованы, программа сама ведёт к анализу." },
+      { sel: '[data-gd="skip"]', opt: 1, tx: "<b>⏭ Пропустить</b>: у этой эпохи зоны не нужны (сцена без листвы и неба). Она уходит в «Отложенное»." },
+    ],
+    warn: ["Зоны не обязательны: без них анализ работает по всей картинке, но шума будет больше."],
+    done: (S) => { const it = GD_ITEMS.zones(S); return !!it && it.every((i) => !i.pending); },
+    note: (S) => { const it = GD_ITEMS.zones(S); return it ? `эпох без зон: ${it.filter((i) => i.pending).length} из ${it.length}` : ""; } },
 
   // ---------------- C. Анализ
   { id: "profile", ph: "C", ic: "🧩", t: "Профиль эпох (шумовые маски)", time: "минуты на эпоху", route: "#/stages",
@@ -177,7 +193,7 @@ const GD_STEPS = [
     warn: ["Включайте после того, как список файлов в сухом прогоне оказался верным.", "Снапшоты DSM держат удалённое до ротации: точки удаляете вы в DSM."],
     done: (S) => (S.se && S.se.cleanup_mode) === "live", note: (S) => (S.se ? (S.se.cleanup_mode === "live" ? "боевой режим" : "сухой прогон") : "") },
 
-  { id: "rest", ph: "D", ic: "🗂️", t: "Разобрать остальные блоки", time: "вечер", route: "#/",
+  { id: "rest", ph: "D", ic: "🗂️", t: "Разобрать остальные блоки", time: "вечер", route: "#/decide",
     why: "Идите сверху вниз: первые блоки дают основную часть освобождённого места.",
     spots: [
       { sel: "#topblocks table", tx: "Список от самых тяжёлых. Клик по строке открывает блок. После решения программа сама ведёт к следующему." },
@@ -297,6 +313,12 @@ const GD_ITEMS = {
     const ok = new Set(S.ep.cameras.filter((c) => c.frames_ok > 0).map((c) => c.name));
     return S.td.epochs.filter((e) => ok.has(e.camera)).map((e) => ({ key: "e:" + e.id, label: `${e.camera}: ${e.name || "эпоха " + (e.idx + 1)} (с ${fday(e.start)})`, hash: "#/epoch/" + e.id, pending: !e.role }));
   },
+  zones: (S) => {
+    if (!S.ep || !S.td) return null;
+    const ok = new Set(S.ep.cameras.filter((c) => c.frames_ok > 0).map((c) => c.name));
+    return S.td.epochs.filter((e) => ok.has(e.camera) && GD_ZONE_ROLES.includes(e.role) && e.bytes >= GD_ZONE_MIN_BYTES)
+      .map((e) => ({ key: "z:" + e.id, label: `${e.camera}: ${e.name || "эпоха " + (e.idx + 1)}, зоны (с ${fday(e.start)})`, hash: "#/epoch/" + e.id, focus: "#zbox", pending: !e.zones }));
+  },
   cqual: (S) => (S.cv ? S.cv.cameras.flatMap((c) => c.epochs.map((e) => ({ key: "q:" + e.id, label: `${c.name}: качество «${e.name || "эпоха " + fday(e.start)}»`, hash: "#/convert", focus: `.cvq[data-ep="${e.id}"]`, pending: !e.quality.enabled }))) : null),
 };
 
@@ -344,7 +366,13 @@ async function gdStepTarget(step, S) {
 function gdCtx(G, btn) {
   const R = currentRoute(), byId = (id) => G.steps.find((s) => s.id === id) || null;
   if (btn && btn.dataset.step) return { step: byId(btn.dataset.step), key: btn.dataset.key || null };
-  if (R.page === "epoch") return { step: byId("roles"), key: "e:" + R.arg.split("/")[0] };
+  if (R.page === "epoch") {
+    // an epoch without a role belongs to the roles walk; one with a role but without zones, to the zones walk
+    const id = R.arg.split("/")[0], rs = byId("roles"), zs = byId("zones");
+    const r = rs && rs.items && rs.items.find((x) => x.key === "e:" + id), z = zs && zs.items && zs.items.find((x) => x.key === "z:" + id);
+    if (!(r && r.pending) && z && z.pending) return { step: zs, key: "z:" + id };
+    return { step: rs, key: "e:" + id };
+  }
   if (R.page === "epochs" && R.arg) return { step: byId("bounds"), key: "b:" + R.arg };
   const cur = G.cur;
   return { step: cur && gdStepPages(cur).includes(R.page) ? cur : null, key: null };
@@ -371,6 +399,7 @@ async function gdNext(S, G, ctx) {
 
 function gdNavigate(tg) {
   GD.focus = tg.focus || null;
+  GD.tries = 0;
   GD.top = !tg.focus;
   if (location.hash !== tg.hash) location.hash = tg.hash;
   else gdApplyFocus();
@@ -380,7 +409,10 @@ function gdApplyFocus() {
   if (GD.top) { GD.top = false; window.scrollTo(0, 0); }
   if (!GD.focus) return;
   const el = document.querySelector(GD.focus);
-  if (!el) return;
+  if (!el) { // the screen may still be loading (an epoch screen fetches its data first): look again for a few seconds
+    if ((GD.tries = (GD.tries || 0) + 1) <= 16) setTimeout(gdApplyFocus, 250);
+    return;
+  }
   GD.focus = null;
   const card = el.closest(".epcard") || el;
   card.scrollIntoView({ block: "center", behavior: "smooth" });
@@ -405,6 +437,8 @@ async function gdFlow(b, skip) {
   try {
     const route = currentRoute();
     if (skip && route.page === "epoch" && EP && EP.dirty && !confirm("Несохранённые правки этой эпохи пропадут. Всё равно пропустить?")) return;
+    // on an epoch screen the walk (roles or zones) is decided by what was missing BEFORE saving: giving the epoch a role must not switch the walk
+    const pre = route.page === "epoch" && GD.S ? gdCtx(gdCompute(GD.S), b) : null;
     if (!skip && b.dataset.save) {
       let ok = false;
       try { ok = (await GD_SAVERS[b.dataset.save](b)) !== false; } catch (err) { alert(err.message); }
@@ -413,7 +447,7 @@ async function gdFlow(b, skip) {
     const S = await gdLoad(true, ["ep", "td", "se"]);
     if (route.page === "convert" && typeof CV !== "undefined" && CV) S.cv = CV; // the converter screen has just reloaded it
     let G = gdCompute(S);
-    const ctx = gdCtx(G, b), item = ctx.key && ctx.step && ctx.step.items ? ctx.step.items.find((x) => x.key === ctx.key) : null;
+    const ctx = pre && pre.step ? { step: G.steps.find((s) => s.id === pre.step.id) || null, key: pre.key } : gdCtx(G, b), item = ctx.key && ctx.step && ctx.step.items ? ctx.step.items.find((x) => x.key === ctx.key) : null;
     if (skip) {
       if (!ctx.step) { toast("ℹ️ Здесь нечего пропускать: этот экран сейчас не нужен текущему шагу маршрута."); return; }
       if (ctx.key && item) gdSkipAdd(ctx.key, { kind: "item", step: ctx.step.id, t: item.label, hash: item.hash, focus: item.focus || null });
@@ -485,7 +519,7 @@ async function pGuide() {
     <p class="sub">Три цели: <b>1)</b> найти мусор, <b>2)</b> посмотреть глазами и удалить одобренное, <b>3)</b> пережать остальное в H.265. Дальше раз в месяц повторять на новых клипах.</p>
     <div class="gdmap">${G.phases.map((p, i) => `${i ? '<span class="gd-arr">➜</span>' : ""}<a class="gd-node ${p.current ? "cur" : ""} ${p.doneN === p.total && p.total ? "done" : ""}" href="#/guide" data-gd="phase" data-id="${p.id}" title="${esc(p.goal)}">
       <i class="gd-ring" style="--p:${p.total ? (100 * p.doneN) / p.total : 0}"><b>${p.ic}</b></i><span>${p.name}</span><small>${p.doneN}/${p.total}</small></a>`).join("")}</div>
-    ${cur ? `<div class="gd-next"><div><span class="muted">Сейчас по порядку (${G.doneN + 1} из ${G.total}):</span><br><b style="font-size:18px">${cur.ic} ${cur.t}</b><br><span class="muted">${cur.why}</span>${cur.noteText ? `<br><small class="muted">${esc(cur.noteText)}</small>` : ""}</div>
+    ${cur ? `<div class="gd-next"><div><span class="muted">Сейчас по порядку (${G.doneN + 1} из ${G.total}):</span><br><b style="font-size:1.2rem">${cur.ic} ${cur.t}</b><br><span class="muted">${cur.why}</span>${cur.noteText ? `<br><small class="muted">${esc(cur.noteText)}</small>` : ""}</div>
       <button class="primary" data-gd="show" data-id="${cur.id}">👉 Показать, куда нажимать</button></div>`
       : `<div class="hint ok">🏁 Основной путь пройден (${G.doneN} из ${G.total})${G.skipN || G.deferred.length ? `, кроме отложенного (${G.deferred.length}): список ниже` : ""}. Дальше: «📅 Раз в месяц» на новых клипах.</div>`}
     ${deferHtml}
@@ -603,10 +637,11 @@ function gdCoachUpdate() {
   const G = GD.S ? gdCompute(GD.S) : null;
   const nav = $("#gdnav");
   if (nav) { nav.textContent = G ? `${G.doneN}/${G.total}${G.deferred.length ? ` ⏭${G.deferred.length}` : ""}` : ""; nav.title = G && G.deferred.length ? `Отложено: ${G.deferred.length}` : ""; }
-  if (!G || page === "guide" || GD.spot) { if (box) box.remove(); return; }
+  if (!G || page === "guide" || page === "overview" || page === "cameras" || page === "confirm" || page === "bridge" || GD.spot) { if (box) box.remove(); return; }
   if (!box) { box = document.createElement("div"); box.id = "gdcoach"; document.body.append(box); }
   const cur = G.cur;
-  if (GD.min) {
+  // in «Просто» the hint is a small button: the same step is already on the Home screen
+  if (GD.min || (document.documentElement.classList.contains("simple") && !GD.openNow)) {
     box.className = "gd-coach min";
     box.innerHTML = `<button data-gd="coachopen" title="Развернуть подсказку">🧭 ${cur ? `шаг ${G.doneN + 1}/${G.total}` : "🏁 готово"}</button>`;
     return;
@@ -654,8 +689,8 @@ document.addEventListener("click", async (e) => {
     case "next": gdSpotMove(1); break;
     case "prev": gdSpotMove(-1); break;
     case "stop": gdSpotStop(); break;
-    case "coachmin": GD.min = true; try { localStorage.setItem("gd_coach_min", "1"); } catch (x) { /* ignore */ } gdCoachUpdate(); break;
-    case "coachopen": GD.min = false; try { localStorage.setItem("gd_coach_min", "0"); } catch (x) { /* ignore */ } gdCoachUpdate(); break;
+    case "coachmin": GD.min = true; GD.openNow = false; try { localStorage.setItem("gd_coach_min", "1"); } catch (x) { /* ignore */ } gdCoachUpdate(); break;
+    case "coachopen": GD.min = false; GD.openNow = true; try { localStorage.setItem("gd_coach_min", "0"); } catch (x) { /* ignore */ } gdCoachUpdate(); break;
     case "phase": { const d = document.getElementById("gd-ph-" + b.dataset.id); if (d) { d.open = true; d.scrollIntoView({ behavior: "smooth", block: "start" }); } break; }
     case "resetseen": ["overview", "qdry", "learn"].forEach((k) => { try { localStorage.removeItem("gd_" + k); } catch (x) { /* ignore */ } }); await pGuide(); break;
   }

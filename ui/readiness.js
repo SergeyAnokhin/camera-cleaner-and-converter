@@ -3,7 +3,7 @@
 // A <div data-readiness></div> is filled by itself (also after the screen redraws). Reads state only.
 // Loaded after aistatus.js; uses api, esc, $, OV, fb, int, fday from app.js. Prefix rd*.
 
-const RD_ZONE_ROLES = ["garden", "coop", "trap", "street"]; // roles where zones change the result
+const RD_ZONE_ROLES = GD_ZONE_ROLES; // roles where zones change the result (guide.js)
 const RD_BOGUS_DAY = Math.floor(Date.UTC(2014, 0, 1) / 86400000); // a camera clock before this is a reset clock
 const rdAckGet = () => { try { return JSON.parse(localStorage.getItem("rd_ack") || "{}") || {}; } catch (e) { return {}; } };
 const rdAckPut = (m) => { try { localStorage.setItem("rd_ack", JSON.stringify(m)); } catch (e) { /* storage may be blocked */ } };
@@ -12,18 +12,18 @@ let rdBusy = false;
 const rdEp = (e) => `${esc(e.camera)}: ${esc(e.name || "эпоха с " + fday(e.start))} <span class="muted">· ${fday(e.start)} – ${fday(e.end)} · ${fb(e.bytes)}</span>`;
 
 function rdChecks(st, ep) {
-  const E = st.epochs || [], items = [], GIB = 1073741824;
-  const add = (key, level, title, text, list, link) => items.push({ key, level, title, text, list: list || [], link });
+  const E = st.epochs || [], items = [];
+  const add = (key, level, title, text, list, link, linkText) => items.push({ key, level, title, text, list: list || [], link, linkText });
 
   if (st.epochs_total > st.epochs_with_role) {
     const no = E.filter((e) => !e.role);
-    add("norole", "bad", `🎭 Эпох без роли: ${st.epochs_total - st.epochs_with_role}`, "Эпоха без роли не анализируется вообще: её клипы останутся вне чистки.", no.map((e) => ({ t: rdEp(e), h: "#/epoch/" + e.id })), "#/epochs");
+    add("norole", "bad", `🎭 Эпох без роли: ${st.epochs_total - st.epochs_with_role}`, "Эпоха без роли не анализируется вообще: её клипы останутся вне чистки.", no.map((e) => ({ t: rdEp(e), h: "#/epoch/" + e.id })), no.length ? "#/epoch/" + no[0].id : "#/epochs", no.length ? "▶ Пройти по порядку («Сохранить и дальше»)" : "");
   }
   if (!st.ffmpeg || !st.ffmpeg.ok) add("ffmpeg", "bad", "🎞️ Не найден ffmpeg", "Без него нельзя взять кадры и анализировать клипы. Укажите путь в Настройках.", [], "#/settings");
   if (OV && OV.bounds_total > OV.bounds_confirmed) add("bounds", "warn", `📍 Границ эпох не подтверждено: ${OV.bounds_total - OV.bounds_confirmed}`, "Предложенная граница может быть ложной: тогда две разные сцены попадут в один профиль шума.", [], "#/epochs");
 
-  const noZones = E.filter((e) => e.role && RD_ZONE_ROLES.includes(e.role) && !e.zones && e.bytes >= GIB).sort((a, b) => b.bytes - a.bytes);
-  if (noZones.length) add("zones", "warn", `🗺️ Нет зон у ${noZones.length} эпох (сад, курятник, ловушки, улица)`, "Без зон программа смотрит на всю картинку: листва и небо дадут больше ложного «движения», а люди и звери в зоне дорожки считаются так же, как вне её. Нарисуйте хотя бы у самых больших (открыть эпоху → «Зоны на кадре»).", noZones.slice(0, 8).map((e) => ({ t: rdEp(e), h: "#/epoch/" + e.id })).concat(noZones.length > 8 ? [{ t: `<span class="muted">… и ещё ${noZones.length - 8}</span>` }] : []));
+  const noZones = E.filter((e) => e.role && RD_ZONE_ROLES.includes(e.role) && !e.zones && e.bytes >= GD_ZONE_MIN_BYTES).sort((a, b) => b.bytes - a.bytes);
+  if (noZones.length) add("zones", "warn", `🗺️ Нет зон у ${noZones.length} эпох (сад, курятник, ловушки, улица)`, "Без зон программа смотрит на всю картинку: листва и небо дадут больше ложного «движения», а люди и звери в зоне дорожки считаются так же, как вне её. Нарисуйте хотя бы у самых больших (открыть эпоху → «Зоны на кадре»).", noZones.slice(0, 8).map((e) => ({ t: rdEp(e), h: "#/epoch/" + e.id })).concat(noZones.length > 8 ? [{ t: `<span class="muted">… и ещё ${noZones.length - 8}</span>` }] : []), "#/epoch/" + noZones[0].id, "▶ Пройти по порядку («Сохранить и дальше»)");
 
   const phantom = E.filter((e) => e.clips <= 30 && e.end - e.start >= 30);
   if (phantom.length) add("phantom", "warn", `👻 Почти пустых эпох: ${phantom.length}`, "Десятки клипов растянуты на месяцы или годы: обычно это клипы со сбитыми часами камеры. Такая эпоха ничего не даёт; её можно слить с соседней («🔗 Убрать границу» на ленте камеры).", phantom.map((e) => ({ t: `${rdEp(e)} <span class="muted">· клипов ${int(e.clips)}</span>`, h: "#/epochs/" + encodeURIComponent(e.camera) })));
@@ -50,7 +50,7 @@ function rdHtml(items) {
   return `<div class="card ais"><div class="ais-h"><b>🔎 Что не доделано перед анализом</b> <span class="badge ${bad ? "bad" : shown.length ? "warn" : "ok"}">${head}</span> <button data-rd="refresh" title="Проверить заново">🔄</button></div>
     ${shown.map((i) => `<div class="ais-row ${i.level === "info" ? "" : i.level}"><span class="ais-ic">${ic[i.level]}</span><div style="flex:1"><b>${i.title}</b><br><span class="muted">${i.text}</span>
       ${i.list.length ? `<details><summary class="muted">показать, что именно</summary><ul class="gd-dl">${i.list.map((x) => `<li>${x.t}${x.h ? ` <a class="btn" href="${x.h}">Открыть →</a>` : ""}</li>`).join("")}</ul></details>` : ""}
-      <div class="toolbar">${i.link ? `<a class="btn" href="${i.link}">Перейти</a>` : ""}${i.level === "bad" ? "" : `<button data-rd="ack" data-key="${i.key}" title="Не показывать это замечание (вернуть можно ниже)">Не важно, скрыть</button>`}</div></div></div>`).join("")}
+      <div class="toolbar">${i.link ? `<a class="btn" href="${i.link}">${i.linkText || "Перейти"}</a>` : ""}${i.level === "bad" ? "" : `<button data-rd="ack" data-key="${i.key}" title="Не показывать это замечание (вернуть можно ниже)">Не важно, скрыть</button>`}</div></div></div>`).join("")}
     ${hidden ? `<p class="muted">Скрыто замечаний: ${hidden}. <button data-rd="unack">показать снова</button></p>` : ""}</div>`;
 }
 

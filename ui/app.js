@@ -202,13 +202,13 @@ function currentRoute() {
 
 async function render() {
   const { page, arg } = currentRoute();
-  document.querySelectorAll("nav a[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === (page === "overview" ? "" : page === "camera" ? "" : page === "epoch" ? "epochs" : page)));
+  document.querySelectorAll("nav a[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === (page === "overview" ? "" : page === "camera" ? "archive" : page === "epoch" || page === "epochs" || page === "confirm" ? "cameras" : page === "block" ? "decide" : page)));
   try {
     await loadOverview();
-    if (!OV.guide_done && !OV.cameras.length && page === "overview") { location.hash = "#/guide"; return; }
-    const pages = { overview: pOverview, stages: pStages, camera: pCamera, block: pBlock, quarantine: pQuarantine, findings: pFindings, epochs: (a) => (a ? pTimeline(a) : pEpochs()), epoch: pEpoch, learn: pLearn, convert: pConvert, monthly: pMonthly, guide: pGuide, settings: pSettings };
+    const pages = { overview: pHome, cameras: pCams, confirm: pConfirm, bridge: pBridge, archive: pOverview, decide: pDecide, stages: pStages, camera: pCamera, block: pBlock, quarantine: pQuarantine, findings: pFindings, review: pReview, epochs: (a) => (a ? pTimeline(a) : pEpochs()), epoch: pEpoch, learn: pLearn, convert: pConvert, monthly: pMonthly, guide: pGuide, settings: pSettings };
     await (pages[page] || pOverview)(arg);
-    if (page === "overview" && OV.cameras.length) m6OverviewNote();
+    if (page === "archive" && OV.cameras.length) m6OverviewNote();
+    uxNavSync();
     gdAfterRender();
   } catch (e) {
     view.innerHTML = `<div class="hint bad">❌ ${esc(e.message)}</div>`;
@@ -219,7 +219,7 @@ async function render() {
 async function pOverview() {
   const cams = OV.cameras, t = totals();
   if (!cams.length) {
-    view.innerHTML = `<h2>🏠 Обзор</h2><div class="hint">📂 Архив ещё не проиндексирован. Откройте <a href="#/stages">🧭 Этапы</a> и запустите «Индекс» — программа только прочитает список файлов на шаре (ничего не меняет), около 10 минут на весь архив.</div>`;
+    view.innerHTML = `<h2>📊 Карта архива</h2><div class="hint">📂 Архив ещё не проиндексирован. Откройте <a href="#/stages">🧭 Этапы</a> и запустите «Индекс» — программа только прочитает список файлов на шаре (ничего не меняет), около 10 минут на весь архив.</div>`;
     return;
   }
   const workers = OV.workers, estAll = (t.files * 1.5) / workers, estDense = (t.dense_clips * 1.5) / workers;
@@ -230,7 +230,7 @@ async function pOverview() {
   const bad = cams.filter((c) => c.state === "incomplete" || c.state === "error");
   if (bad.length) issues.push(`⚠️ Камеры с ошибками чтения: ${bad.map((c) => esc(c.name)).join(", ")}. Числа по ним неполные; ничего не помечено как «пропавшее».`);
   view.innerHTML = `
-    <h2>🏠 Обзор архива</h2>
+    <h2>📊 Карта архива</h2>
     <p class="sub">Шара: <span class="mono">${esc(OV.root)}</span> · индекс от ${OV.last_index ? ftime(OV.last_index) : "—"}</p>
     <div class="hint">💡 Это карта архива до анализа: где лежит объём и где клипов особенно много в час (там чаще всего пустые записи). Решения об удалении принимаются на экране блока (сначала самые тяжёлые — они в списке ниже); числа помогают понять, с чего начинать.</div>
     ${issues.map((i) => `<div class="hint warn">${i}</div>`).join("")}
@@ -329,7 +329,7 @@ async function pCamera(name) {
   if (c.mtime_files) notes.push(`<div class="hint warn">⏱ У ${int(c.mtime_files)} клипов (${pct(c.mtime_files, c.files)}) время взято из даты файла, а не из имени. Если камера пережималась, эти даты сдвинуты.</div>`);
   if (c.missing_files) notes.push(`<div class="hint">📭 ${int(c.missing_files)} файлов, которые были в прошлом индексе, с шары пропали (учтены отдельно, в объём не входят).</div>`);
   view.innerHTML = `
-    <p><a href="#/">← Обзор</a></p>
+    <p><a href="#/archive">← Карта архива</a></p>
     <h2>📷 ${esc(c.name)} ${badge(c.state)}</h2>
     <p class="sub">${c.first_ts ? fdate(c.first_ts) + " – " + fdate(c.last_ts) : "период неизвестен"} · индекс от ${c.scanned_at ? ftime(c.scanned_at) : "—"}${c.scan_secs ? " (" + fdur(c.scan_secs) + ")" : ""}</p>
     ${notes.join("")}
@@ -415,14 +415,15 @@ async function pStages() {
   const cams = OV.cameras;
   view.innerHTML = `
     <h2>🧭 Этапы</h2>
-    <p class="sub">Конвейер из docs/design.md. Готовы этапы «Индекс», «Эпохи», «Профиль», «Движение», «Люди и звери», «ИИ для спорного», «Блоки», просмотр, карантин и «Обучение»; «Конвертер H.265» и «Раз в месяц» — на своих экранах. Тяжёлые этапы сразу не запускаются: они делят шару и слабый ПК.</p>
+    <p class="sub">Что делает каждый этап и как его запустить. Тяжёлые этапы стартуют только по вашей кнопке: они делят шару и слабый ПК.</p>
+    <details class="stages-d"><summary>📖 Что делает каждый этап (${STAGE_LIST.length})</summary>
     <div class="stages">${STAGE_LIST.map(([id, ic, name, text, cost, ms, live], i) => `
       <div class="stage ${live ? "live" : "soon"}"><h4>${ic} ${i + 1}. ${name} ${live ? '<span class="badge ok">готов</span>' : `<span class="badge">этап ${ms}</span>`}</h4>
       <p>${text}</p><p>⏱ ${cost}</p>
       ${id === "epochs" ? `<p>Сейчас: кадров ${int(EPV.cameras.reduce((a, c) => a + c.frames_ok, 0))} из ${int(EPV.cameras.reduce((a, c) => a + c.days, 0))} дней · эпох ${int(EPV.cameras.reduce((a, c) => a + c.epochs, 0))} · <a href="#/epochs">открыть</a></p>` : ""}
       ${id === "learn" ? '<p><a href="#/learn">🧠 открыть «Историю и обучение»</a></p>' : ""}
       ${id === "convert" ? '<p><a href="#/convert">🎞️ открыть «Конвертер»</a> · <a href="#/monthly">📅 «Раз в месяц»</a></p>' : ""}
-      ${id === "index" ? `<p>${cams.length ? `Сейчас: ${int(cams.length)} камер, ${int(totals().files)} клипов, индекс от ${OV.last_index ? ftime(OV.last_index) : "—"}` : "Ещё не запускался"}</p>` : ""}</div>`).join("")}</div>
+      ${id === "index" ? `<p>${cams.length ? `Сейчас: ${int(cams.length)} камер, ${int(totals().files)} клипов, индекс от ${OV.last_index ? ftime(OV.last_index) : "—"}` : "Ещё не запускался"}</p>` : ""}</div>`).join("")}</div></details>
     <h3>▶️ Запуск этапа «Индекс»</h3>
     <div class="card" id="idxbox"></div>
     <h3>▶️ Запуск этапа «Эпохи»</h3>
@@ -474,7 +475,7 @@ async function pSettings() {
   const s = await api("/api/settings");
   view.innerHTML = `
     <h2>⚙️ Настройки</h2>
-    <p class="sub">Файл: <span class="mono">${esc(s.config_file)}</span> (в git не попадает)</p>
+    <p class="sub">Сохраняются в файле на этом ПК (в git не попадает). <span class="mono adv">${esc(s.config_file)}</span></p>
     <div class="card" style="max-width:720px">
       <b>📂 Архив и анализ</b>
       <label class="row"><span>📂 Путь к архиву (шара)</span><input type="text" id="s-root" value="${esc(s.root)}" placeholder="\\\\nas\\Camera"><small>Папка, внутри которой по одной папке на камеру.</small></label>
@@ -533,7 +534,7 @@ async function pEpochs() {
   const t = cams.reduce((a, c) => ({ days: a.days + c.days, ok: a.ok + c.frames_ok, bad: a.bad + c.frames_failed, todo: a.todo + c.todo, ep: a.ep + c.epochs, bounds: a.bounds + Math.max(c.epochs - 1, 0), conf: a.conf + c.confirmed, bytes: a.bytes + c.bytes }), { days: 0, ok: 0, bad: 0, todo: 0, ep: 0, bounds: 0, conf: 0, bytes: 0 });
   view.innerHTML = `
     <h2>📍 Эпохи камер</h2>
-    <p class="sub">Эпоха — период, когда камера стояла в одном месте с одним ракурсом и задачей. Методика чистки, шумовые маски и зоны привязаны к эпохе, а не к имени камеры.</p>
+    <p class="sub">Эпоха — период, когда камера стояла в одном месте. Методика чистки, маски и зоны привязаны к эпохе, а не к имени камеры.</p>
     <div class="hint">💡 <b>Что здесь и что делать.</b> Программа берёт по одному кадру в день, сравнивает соседние дни и предлагает границы эпох. Дальше вы <b>открываете камеру</b>, смотрите кадры по обе стороны каждой границы и числа сходства, подтверждаете или двигаете границу, называете эпоху и выбираете роль (детская, сад, курятник…). Для сада и курятника можно нарисовать зоны. Кадры берутся этапом «Эпохи» (<a href="#/stages">🧭 Этапы</a>); он читает шару и ничего не меняет.</div>
     ${d.ffmpeg.ok ? "" : `<div class="hint bad">❌ ${esc(d.ffmpeg.error)}. Установите ffmpeg или укажите путь в <a href="#/settings">Настройках</a>.</div>`}
     ${t.todo ? `<div class="hint warn">⏳ Кадров ещё нужно взять: ${int(t.todo)} (≈ ${fdur((t.todo * d.frame_secs) / Math.max(OV.workers, 1))} при ${OV.workers} потоках). Запуск — на экране <a href="#/stages">🧭 Этапы</a>; пока можно работать с тем, что уже готово.</div>` : ""}
@@ -656,7 +657,8 @@ function epochCard(e, cam) {
   return `<div class="epoch" style="--rc:${rc}">
     <div class="ehead"><span class="num">${e.idx + 1}</span> <a href="#/epoch/${e.id}"><b>${esc(epName(e))}</b></a> ${roleBadge(e.role)}
       ${e.role === "nursery" || e.no_cloud ? '<span class="badge warn" title="Кадры этой эпохи не уходят в облачный ИИ">🔒 без облака</span>' : ""}
-      ${e.zones.length ? `<span class="badge" title="Нарисованные зоны">🗺️ зон: ${e.zones.length}</span>` : ""}</div>
+      ${e.zones.length ? `<span class="badge" title="Нарисованные зоны">🗺️ зон: ${e.zones.length}</span>` : ""}
+      ${e.draft ? `<span class="badge warn" title="ИИ предложил название, роль и зоны; ничего не применено, пока вы не откроете эпоху, не примете и не сохраните">🤖 не проверено</span>` : ""}</div>
     <div class="enums">
       <span>📅 ${fday(e.start)} – ${fday(e.end)} <b>(${fdays(e.span_days)})</b></span>
       <span>🎞️ ${int(e.clips)} клипов</span><span>💾 <b>${fb(e.bytes)}</b> (${pct(e.bytes, cam.bytes)} камеры)</span>
@@ -678,8 +680,9 @@ async function pEpoch(arg) {
   const d = await api("/api/epoch/" + idStr);
   ROLES = d.roles;
   const e = d.epoch, cam = d.camera;
-  EP = { id: e.id, camId: cam.id, cam: cam.name, zones: JSON.parse(JSON.stringify(e.zones)), draft: [], mode: "poly", kind: "plausible", frameDay: d.frames.length ? d.frames[Math.floor(d.frames.length / 2)].day : null, dirty: false, e, d };
+  EP = { id: e.id, camId: cam.id, cam: cam.name, zones: JSON.parse(JSON.stringify(e.zones)), draft: [], proposal: null, mode: "poly", kind: "plausible", frameDay: d.frames.length ? d.frames[Math.floor(d.frames.length / 2)].day : null, dirty: false, e, d };
   const b = e.boundary;
+  if (e.draft) EP.proposal = { draft: true, provider: e.draft.source, model: "", ms: 0, cost_eur: 0, role: e.draft.role || null, name: e.draft.name, note: e.draft.note, zones: e.draft.zones, walk_cells: 0, noise_cells: 0, cells: 0 };
   view.innerHTML = `
     <p><a href="#/epochs/${encodeURIComponent(cam.name)}">← ${esc(cam.name)}: лента эпох</a>${d.prev ? ` · <a href="#/epoch/${d.prev.id}">⬅️ предыдущая</a>` : ""}${d.next ? ` · <a href="#/epoch/${d.next.id}">следующая ➡️</a>` : ""}</p>
     <h2>✏️ ${esc(epName(e))} <small class="muted">эпоха ${e.idx + 1} из ${d.count}</small></h2>
@@ -717,6 +720,11 @@ async function pEpoch(arg) {
           <label class="zk"><input type="radio" name="zmode" value="poly" checked> многоугольник (клики, Enter — замкнуть)</label>
           <label class="zk"><input type="radio" name="zmode" value="rect"> прямоугольник (тянуть мышью)</label>
         </div>
+        <div class="toolbar zai"><button data-act="zai" id="zai-btn" title="Один запрос по выбранному кадру: роль, название и зоны. Вы поправите и сохраните">🤖 ИИ предложит роль, название и зоны</button>
+          <select id="zai-prov" title="Какая модель смотрит кадр"><option value="auto">авто: облако, если этой эпохе можно</option><option value="gemini">☁️ Gemini (≈ 2 с, доли цента)</option><option value="ollama">💻 Ollama на этом ПК (бесплатно, ≈ 5 мин)</option></select>
+          <button data-ai="open" title="Что отправлено в модель и что пришло, время и стоимость">🔍 Что отправлено</button>
+          <span class="muted" id="zai-msg">Берётся кадр, выбранный выше. Роль и запреты облака — те, что сохранены для эпохи.</span></div>
+        <div id="zai-box"></div>
         <div class="zbox" id="zbox">${EP.frameDay != null ? `<img id="zimg" src="${frameUrl(cam.id, EP.frameDay)}" alt="" draggable="false">` : '<div class="muted" style="padding:40px">Нет кадра для рисования</div>'}<svg id="zsvg" viewBox="0 0 1000 1000" preserveAspectRatio="none"></svg><div id="zdots"></div></div>
         <div class="toolbar"><button data-act="zclose">⭕ Замкнуть</button><button data-act="zundo">↩️ Убрать последнюю точку</button><button data-act="zcancel">✖️ Отменить рисование</button><span class="muted" id="zhelp"></span></div>
       </div>
@@ -785,10 +793,57 @@ function zoneRedraw() {
   const svg = $("#zsvg");
   if (!svg) return;
   const poly = (pts, color, dashed) => `<polygon points="${pts.map((p) => `${p[0] * 1000},${p[1] * 1000}`).join(" ")}" fill="${color}" fill-opacity="${dashed ? 0.12 : 0.28}" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke" ${dashed ? 'stroke-dasharray="6 4"' : ""}/>`;
-  svg.innerHTML = EP.zones.map((z) => poly(z.points, ZONE_KIND[z.kind][0], false)).join("") + (EP.draft.length ? (EP.mode === "rect" ? poly(EP.draft, ZONE_KIND[EP.kind][0], true) : `<polyline points="${EP.draft.map((p) => `${p[0] * 1000},${p[1] * 1000}`).join(" ")}" fill="none" stroke="${ZONE_KIND[EP.kind][0]}" stroke-width="2" vector-effect="non-scaling-stroke" stroke-dasharray="6 4"/>`) : "");
+  const prop = EP.proposal ? EP.proposal.zones.map((z) => poly(z.points, ZONE_KIND[z.kind][0], true)).join("") : "";
+  zaiBox();
+  svg.innerHTML = EP.zones.map((z) => poly(z.points, ZONE_KIND[z.kind][0], false)).join("") + prop + (EP.draft.length ? (EP.mode === "rect" ? poly(EP.draft, ZONE_KIND[EP.kind][0], true) : `<polyline points="${EP.draft.map((p) => `${p[0] * 1000},${p[1] * 1000}`).join(" ")}" fill="none" stroke="${ZONE_KIND[EP.kind][0]}" stroke-width="2" vector-effect="non-scaling-stroke" stroke-dasharray="6 4"/>`) : "");
   $("#zdots").innerHTML = EP.mode === "poly" ? EP.draft.map((p, i) => `<i class="dot ${i === 0 ? "first" : ""}" style="left:${p[0] * 100}%;top:${p[1] * 100}%;background:${ZONE_KIND[EP.kind][0]}"></i>`).join("") : "";
   $("#zlist").innerHTML = EP.zones.length ? EP.zones.map((z, i) => `<div class="zitem"><i style="background:${ZONE_KIND[z.kind][0]}"></i><span>${ZONE_KIND[z.kind][1]} <small class="muted">(${z.points.length} точек)</small></span><button data-act="zkind" data-i="${i}" title="Сменить вид зоны">⇄</button><button data-act="zdel" data-i="${i}" title="Удалить зону">🗑</button></div>`).join("") + `<button data-act="zclear">🧹 Удалить все зоны</button>` : '<p class="muted">Зон пока нет.</p>';
   $("#zhelp").textContent = EP.mode === "poly" ? (EP.draft.length ? `точек: ${EP.draft.length}${EP.draft.length >= 3 ? " — Enter или клик у первой точки замкнёт" : ""}` : "кликайте по углам области") : "зажмите кнопку мыши и тяните";
+}
+
+// ---- AI proposal of zones: shown dashed over the frame, nothing is saved until the user accepts and saves
+const SRC_DRAFT = { claude: "Claude по кадрам эпохи", gemini: "Gemini", ollama: "Ollama" };
+function zaiBox() {
+  const box = $("#zai-box");
+  if (!box) return;
+  const p = EP.proposal;
+  if (!p) { box.innerHTML = ""; return; }
+  const secs = (p.ms / 1000).toFixed(p.ms < 10000 ? 1 : 0);
+  // role and name are only proposals: they fill empty fields, never overwrite what you typed or chose
+  const curRole = $("#e-role").value, curName = $("#e-name").value.trim();
+  const aiRole = p.role ? roleOf(p.role) : null;
+  const meta = [aiRole ? `🎭 роль: <b>${aiRole.emoji} ${esc(aiRole.label)}</b>${curRole && curRole !== p.role ? ` <span class="muted">(у вас: ${esc(roleOf(curRole).label)}, останется)</span>` : ""}` : "", p.name ? `🏷️ название: <b>${esc(p.name)}</b>${curName && curName !== p.name ? ' <span class="muted">(у вас уже есть, останется)</span>' : ""}` : ""].filter(Boolean).join(" · ");
+  const head = p.draft
+    ? `🤖 <b>Черновик, не проверен</b> (${esc(SRC_DRAFT[p.provider] || p.provider)}): ${p.zones.length ? `зон — ${p.zones.length}, на кадре пунктиром. ` : ""}${p.note ? `<i>${esc(p.note)}</i>` : ""}`
+    : `🤖 <b>Предложение ИИ</b> (${p.provider === "gemini" ? "☁️" : "💻"} ${esc(p.model)}${p.model_seen && p.model_seen !== p.model ? ` ⚠️ сервер ответил: ${esc(p.model_seen)}` : ""}, ${secs} с${p.cost_eur ? `, ${(p.cost_eur * 100).toFixed(3)} цента €` : ""}): 🟩 клеток для ходьбы — ${p.walk_cells}, 🟧 шума — ${p.noise_cells} из ${p.cells}. На кадре — пунктиром.`;
+  box.innerHTML = `<div class="hint">${head}${meta ? `<br>${meta}` : ""}<br>ИИ ошибается: примите и поправьте (удалить, сменить вид ⇄, дорисовать), потом «Сохранить».${p.why_not_cloud ? `<br><span class="muted">☁️ облако не использовано: ${esc(p.why_not_cloud)}</span>` : ""}
+    <div class="toolbar"><button data-act="zaiaccept">✅ Принять${EP.zones.length ? " (заменить мои зоны)" : ""}</button>${EP.zones.length ? '<button data-act="zaiadd">➕ Добавить к моим</button>' : ""}<button data-act="zaino">✖️ Отклонить</button></div></div>`;
+}
+
+function zaiFill() {
+  const p = EP.proposal, role = $("#e-role"), name = $("#e-name");
+  if (p.role && !role.value) { role.value = p.role; role.dispatchEvent(new Event("change")); }
+  if (p.name && !name.value.trim()) { name.value = p.name; EP.dirty = true; }
+}
+
+async function zoneAsk() {
+  if (EP.frameDay == null) return alert("Нет кадра: запустите этап «Эпохи»");
+  const btn = $("#zai-btn"), msg = $("#zai-msg");
+  btn.disabled = true; EP.proposal = null; zoneRedraw();
+  const prov = $("#zai-prov").value;
+  const t0 = Date.now();
+  // who is really asked and the usual time come from the journal of questions (the server chooses the model)
+  let who = "", usual = "";
+  api("/api/ailog?limit=1").then((h) => { const p = prov === "auto" ? null : prov; const t = h.typical_ms[p || "ollama"]; if (p && t) usual = `, обычно ≈ ${(t / 1000).toFixed(t < 10000 ? 1 : 0)} с`; }).catch(() => {});
+  const poll = setInterval(async () => {
+    try { const q = await api("/api/ailog/last"); if (q.state === "sending" && q.at >= Math.floor(t0 / 1000) - 2) { who = `${q.provider === "gemini" ? "☁️" : "💻"} ${q.model}`; const t = (await api("/api/ailog?limit=1")).typical_ms[q.provider]; usual = t ? `, обычно ≈ ${(t / 1000).toFixed(t < 10000 ? 1 : 0)} с` : ""; } } catch (e) { /* the journal is only a hint */ }
+  }, 2000);
+  const tick = setInterval(() => (msg.textContent = `⏳ ${who || "ИИ"} смотрит кадр… прошло ${Math.round((Date.now() - t0) / 1000)} с${usual}`), 500);
+  try {
+    EP.proposal = await api(`/api/epoch/${EP.id}/zones/suggest`, { day: EP.frameDay, provider: prov });
+    msg.textContent = EP.proposal.zones.length ? "✅ готово: предложение на кадре пунктиром" : "ИИ не нашёл, что разметить";
+  } catch (err) { msg.textContent = "❌ " + err.message; }
+  finally { clearInterval(tick); clearInterval(poll); btn.disabled = false; zoneRedraw(); }
 }
 
 async function shiftShow(day) {
@@ -804,7 +859,8 @@ async function saveEpoch(confirmToo) {
   const e = EP.e, ro = $("#e-role").value;
   const res = $("#esaveres");
   try {
-    await api("/api/epoch/" + EP.id, { name: $("#e-name").value, role: ro, note: $("#e-note").value, no_cloud: $("#e-nocloud").checked, cloud_ok: $("#e-cloudok").checked, zones: EP.zones });
+    await api("/api/epoch/" + EP.id, { name: $("#e-name").value, role: ro, note: $("#e-note").value, no_cloud: $("#e-nocloud").checked, cloud_ok: $("#e-cloudok").checked, zones: EP.zones, draft_applied: !!EP.draftApplied });
+    EP.draftApplied = false;
     if (confirmToo) await api(`/api/epoch/${EP.id}/confirm`, {});
     EP.dirty = false;
     res.textContent = "✅ сохранено, профиль записан в profiles/";
@@ -949,6 +1005,16 @@ document.addEventListener("click", async (e) => {
       case "zcancel": EP.draft = []; zoneRedraw(); break;
       case "zdel": EP.zones.splice(Number(b.dataset.i), 1); EP.dirty = true; zoneRedraw(); break;
       case "zkind": { const z = EP.zones[Number(b.dataset.i)]; z.kind = z.kind === "noise" ? "plausible" : "noise"; EP.dirty = true; zoneRedraw(); break; }
+      case "zai": await zoneAsk(); break;
+      case "zaiaccept": if (EP.proposal) { if (EP.proposal.draft) EP.draftApplied = true; zaiFill(); EP.zones = EP.proposal.zones.map((z) => ({ kind: z.kind, points: z.points })); EP.proposal = null; EP.dirty = true; zoneRedraw(); } break;
+      case "zaiadd": if (EP.proposal) { if (EP.proposal.draft) EP.draftApplied = true; zaiFill(); EP.zones.push(...EP.proposal.zones.map((z) => ({ kind: z.kind, points: z.points }))); EP.proposal = null; EP.dirty = true; zoneRedraw(); } break;
+      case "zaino": {
+        if (EP.proposal && EP.proposal.draft) {
+          if (!confirm("Удалить черновик ИИ для этой эпохи? Он больше не вернётся.")) break;
+          await api(`/api/epoch/${EP.id}/draft/clear`, {});
+        }
+        EP.proposal = null; zoneRedraw(); break;
+      }
       case "zclear": if (confirm("Удалить все зоны этой эпохи?")) { EP.zones = []; EP.dirty = true; zoneRedraw(); } break;
       case "start": {
         const cams = [...document.querySelectorAll("[data-cam]")].filter((c) => c.checked).map((c) => c.dataset.cam);

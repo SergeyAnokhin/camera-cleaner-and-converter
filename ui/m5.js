@@ -36,7 +36,7 @@ function matrixHtml(rows) {
     return `<tr>${i === 0 ? `<td rowspan="${list.length}"><b>${esc(src)}</b></td>` : ""}<td>«${esc(r.said_ru)}»</td><td class="n">${int(r.keep)}</td><td class="n">${int(r.junk)}</td><td class="n">${ag}</td></tr>`;
   }).join("")).join("");
   return `<table class="mini matrix"><tr><th>Кто</th><th>Сказал</th><th class="n" title="Вы оставили клип (отметка, вердикт «есть кто-то»)">👤 вы: оставить</th><th class="n" title="Вы одобрили удаление или сказали «никого»">🗑️ вы: мусор</th><th class="n">Подтверждено</th></tr>${body}</table>
-    <p class="muted" style="font-size:12px">«Подтверждено» — сколько раз ваше решение совпало со сказанным: «человек/зверь» ↔ вы оставили, «никого/птица/мусор» ↔ вы одобрили удаление. «Спорное» и «не понять» ничего не утверждают.</p>`;
+    <p class="muted" style="font-size:.8125rem">«Подтверждено» — сколько раз ваше решение совпало со сказанным: «человек/зверь» ↔ вы оставили, «никого/птица/мусор» ↔ вы одобрили удаление. «Спорное» и «не понять» ничего не утверждают.</p>`;
 }
 
 // ---------- overview ----------
@@ -63,7 +63,7 @@ async function pLearn(arg) {
       <td><small>${d.action === "clip_verdict" ? `«${esc(PICK.find((x) => x[0] === d.reason)?.[1] || d.reason)}» · <span class="mono">${esc(d.path)}</span>` : `${esc(REASON_RU[d.reason] || d.reason)}${d.marked ? ` · отмечено ${int(d.marked)}` : ""}`}</small></td>
       <td class="n">${d.action === "clip_verdict" ? "1 клип" : `${int(d.clips)} · ${gib(d.bytes)}`}</td><td class="n">v${d.mver}</td></tr>`).join("");
   view.innerHTML = `<h2>🧠 История и обучение</h2>
-    <p class="sub">Что ваши решения говорят о методике каждой эпохи: где она ошиблась, что поправить и что изменится. Методика меняется только по вашей кнопке, каждая правка — новая версия с историей и откатом.</p>
+    <p class="sub">Что ваши решения говорят о методике каждой эпохи: где она ошиблась и что поправить. Методика меняется только по вашей кнопке, каждая правка — новая версия с откатом.</p>
     <div class="hint">💡 <b>Как это работает.</b> 1) Вы решаете по блокам («Удалить», «кроме отмеченных», «Не удалять») и по клипам («✏️ это…»); в сухом прогоне решения тоже запоминаются. 2) Здесь видно, сколько гигабайт методика предложила верно, а где ошиблась: отмеченные вами клипы — «ложный мусор». 3) Для каждой ошибки программа ищет причину (слабая рамка ниже порога, объект вне зоны, пятно под шумовой маской, ответ ИИ) и предлагает правку с прогнозом. 4) «Применить» пишет новую версию методики эпохи в профиль и пересчитывает только затронутое; что изменилось — в отчёте пересчёта. Цель — 2–3 итерации на эпоху.</div>
     <div class="kpis">
       ${kpi(int(t.decisions), "🗳️ решений по блокам", `${t.dry ? `🧪 из них сухих ${int(t.dry)} · ` : ""}эпох с решениями: ${withDec}`)}
@@ -87,7 +87,7 @@ async function pLearn(arg) {
 function runHtml(r, withEpoch) {
   const a = r.after;
   const head = `<div class="ehead">${runBadge(r.state)} <b>v${r.ver}</b>${withEpoch ? ` · <a href="#/learn/${r.epoch_id}">${esc(r.camera)} · ${esc(r.epoch || "эпоха")}</a>` : ""} <small class="muted">${ftime(r.started)}${r.finished ? " → " + ftime(r.finished) : ""} · шаги: ${(r.steps || []).map((s) => STEP_RU[s] || s).join(" → ")}</small></div>`;
-  const note = r.note ? `<div class="muted" style="font-size:12px">${esc(r.note)}</div>` : "";
+  const note = r.note ? `<div class="muted" style="font-size:.8125rem">${esc(r.note)}</div>` : "";
   const again = !withEpoch && ["pending", "stopped", "error"].includes(r.state) ? `<div class="toolbar"><button class="primary" data-m5="rerun">▶️ Пересчитать</button><label title="Только для эпох, где облако разрешено; по умолчанию — только Ollama"><input type="checkbox" id="l-cloud" ${lCloud ? "checked" : ""}> ☁️ спорное — и в облако (по настройкам и бюджету)</label></div>` : "";
   if (!a) return `<div class="card">${head}${note}${again}</div>`;
   const blocks = a.blocks.filter((b) => b.change !== "same");

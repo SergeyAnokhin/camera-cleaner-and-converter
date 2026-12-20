@@ -81,17 +81,29 @@ async fn overview(State(app): State<Shared>) -> ApiResult {
 /// "next unfilled epoch" walk. Light on purpose: no frames, no similarity curves.
 async fn todo(State(app): State<Shared>) -> ApiResult {
     let data = with_db(&app, |conn| {
-        let mut st = conn.prepare("SELECT e.id,c.name,e.start_day,e.name,e.role,e.confirmed,e.origin FROM epochs e JOIN cameras c ON c.id=e.camera_id WHERE c.files>0 ORDER BY c.name,e.start_day")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?, r.get::<_, String>(6)?)))?;
+        let mut st = conn.prepare("SELECT e.id,c.id,c.name,e.start_day,e.name,e.role,e.confirmed,e.origin,e.zones FROM epochs e JOIN cameras c ON c.id=e.camera_id WHERE c.files>0 ORDER BY c.name,e.start_day")?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, i64>(6)?, r.get::<_, String>(7)?, r.get::<_, String>(8)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
         let (mut out, mut last, mut idx) = (Vec::new(), String::new(), 0_i64);
-        for row in rows {
-            let (id, camera, start, name, role, confirmed, origin) = row?;
-            if camera != last {
+        for (i, (id, cam_id, camera, start, name, role, confirmed, origin, zones)) in rows.iter().enumerate() {
+            if *camera != last {
                 last = camera.clone();
                 idx = 0;
             }
-            out.push(json!({ "id": id, "camera": camera, "idx": idx, "start": start, "name": name, "role": role, "confirmed": confirmed != 0 || idx == 0, "origin": origin }));
+            // the epoch ends the day before the next one of the same camera starts (the first one reaches back to the start of the archive)
+            let from = if idx == 0 { i64::MIN } else { *start };
+            let to = rows.get(i + 1).filter(|n| n.1 == *cam_id).map(|n| n.3 - 1).unwrap_or(i64::MAX);
+            let bytes: i64 = conn.query_row("SELECT coalesce(sum(bytes),0) FROM rollup WHERE camera_id=?1 AND day BETWEEN ?2 AND ?3", rusqlite::params![cam_id, from, to], |r| r.get(0))?;
+            let zones_n = serde_json::from_str::<Value>(zones).ok().and_then(|v| v.as_array().map(|a| a.len())).unwrap_or(0);
+            out.push(json!({ "id": id, "camera": camera, "idx": idx, "start": start, "name": name, "role": role, "confirmed": *confirmed != 0 || idx == 0, "origin": origin, "zones": zones_n, "bytes": bytes }));
             idx += 1;
+        }
+        // epochs that carry an AI draft (the table may not exist in an old database)
+        let drafted: std::collections::HashSet<i64> = conn.prepare("SELECT epoch_id FROM epoch_drafts").and_then(|mut st| st.query_map([], |r| r.get::<_, i64>(0))?.collect()).unwrap_or_default();
+        for e in out.iter_mut() {
+            let id = e["id"].as_i64().unwrap_or(0);
+            e["draft"] = json!(drafted.contains(&id));
         }
         Ok(json!({ "epochs": out }))
     })
@@ -214,10 +226,14 @@ async fn update(State(app): State<Shared>, Path(id): Path<i64>, Json(v): Json<Va
     let edit = profiles::Edit { name: opt_string(&v, "name"), role: opt_string(&v, "role"), note: opt_string(&v, "note"), no_cloud: v.get("no_cloud").and_then(Value::as_bool), cloud_ok: v.get("cloud_ok").and_then(Value::as_bool), zones };
     let app2 = app.clone();
     let min_conf = app.cfg.read().unwrap().ai.min_conf;
+    let draft_done = v.get("draft_applied").and_then(Value::as_bool).unwrap_or(false);
     let res = with_db(&app, move |conn| {
         let old: Option<String> = conn.query_row("SELECT zones FROM epochs WHERE id=?1", [id], |r| r.get(0)).ok();
         Ok(match profiles::update(conn, id, edit) {
             Ok(cam) => {
+                if draft_done {
+                    profiles::clear_draft(conn, id);
+                }
                 // A zone change is a version of the epoch's method (stage M5): history and rollback.
                 let ver = old.map(|o| crate::method::note_zones(conn, id, &o, min_conf));
                 json!({ "ok": true, "export": export_after(&app2, conn, cam), "method_ver": ver.and_then(|v| v.ok()).flatten() })

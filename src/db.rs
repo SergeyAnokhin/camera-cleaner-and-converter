@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use std::path::Path;
 
 /// Current schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 11;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE cameras (
@@ -381,6 +381,76 @@ ALTER TABLE quarantine_batches ADD COLUMN kind TEXT NOT NULL DEFAULT 'block';   
 /// against the budget until the answer arrives). `ai_batch_items` keeps what is needed to write
 /// the verdicts after a restart: which clip sat in which cell, in which question version.
 /// Additive only.
+/// Drafts of epoch fields proposed by an AI (a model or Claude in a chat): kept apart from the epoch
+/// itself, so nothing in the method changes until the user accepts the draft and saves the epoch.
+const SCHEMA_V9: &str = "
+CREATE TABLE IF NOT EXISTS epoch_drafts (
+  epoch_id INTEGER PRIMARY KEY,
+  role TEXT NOT NULL DEFAULT '',          -- proposed role ('' = none)
+  name TEXT NOT NULL DEFAULT '',
+  zones TEXT NOT NULL DEFAULT '[]',       -- same format as epochs.zones
+  source TEXT NOT NULL,                   -- who proposed: claude | gemini | ollama
+  note TEXT NOT NULL DEFAULT '',          -- how sure and why, one line
+  created INTEGER NOT NULL
+);
+";
+
+/// Queue of odd clips for an AI check, and what the analyses said (Gemini, a local model, Claude in a chat).
+const SCHEMA_V10: &str = "
+CREATE TABLE IF NOT EXISTS review_queue (
+  id INTEGER PRIMARY KEY,
+  camera_id INTEGER NOT NULL,
+  path TEXT NOT NULL,
+  epoch_id INTEGER NOT NULL,
+  ts INTEGER NOT NULL,
+  t REAL NOT NULL DEFAULT 1,              -- second of the clip the frame is taken at
+  box TEXT,                               -- the detector's box [x0,y0,x1,y1], 0..1
+  reason TEXT NOT NULL,                   -- comma list: species | night_blob | ai_rare | ai_unclear | odd_cls
+  detail TEXT NOT NULL DEFAULT '',        -- what the detector and an AI said, one line
+  prio INTEGER NOT NULL DEFAULT 9,
+  state TEXT NOT NULL DEFAULT 'new',      -- new | dismissed
+  frame TEXT,                             -- file name in cache/review once the frame is made
+  created INTEGER NOT NULL,
+  UNIQUE (camera_id, path)
+);
+CREATE TABLE IF NOT EXISTS review_analysis (
+  id INTEGER PRIMARY KEY,
+  review_id INTEGER NOT NULL,
+  source TEXT NOT NULL,                   -- gemini | ollama | claude
+  model TEXT NOT NULL DEFAULT '',
+  cls TEXT NOT NULL,                      -- ai::CLASSES id
+  species TEXT NOT NULL DEFAULT '',
+  unusual INTEGER NOT NULL DEFAULT 0,
+  conf REAL NOT NULL DEFAULT 0,
+  description TEXT NOT NULL DEFAULT '',
+  boxes TEXT NOT NULL DEFAULT '[]',       -- [{label,x0,y0,x1,y1}], 0..1 of the frame
+  tokens_in INTEGER, tokens_out INTEGER,
+  cost_eur REAL NOT NULL DEFAULT 0,
+  at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS review_analysis_item ON review_analysis (review_id);
+";
+
+/// Journal of the questions sent to AI models from the screens (what went out, what came back).
+const SCHEMA_V11: &str = "
+CREATE TABLE IF NOT EXISTS ai_log (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL,                     -- zones | review | test
+  provider TEXT NOT NULL,                 -- ollama | gemini
+  model TEXT NOT NULL,                    -- the model asked (from the settings)
+  model_seen TEXT NOT NULL DEFAULT '',    -- the model the server says answered
+  prompt TEXT NOT NULL,
+  response TEXT,                          -- NULL while the answer has not come
+  state TEXT NOT NULL DEFAULT 'sending',  -- sending | ok | error
+  err TEXT,
+  tokens_in INTEGER, tokens_out INTEGER,
+  cost_eur REAL NOT NULL DEFAULT 0,
+  ms INTEGER,
+  image TEXT,                             -- file name in cache/ailog (the picture that was sent)
+  at INTEGER NOT NULL
+);
+";
+
 const SCHEMA_V8: &str = "
 CREATE TABLE ai_batches (
   id INTEGER PRIMARY KEY,
@@ -458,6 +528,15 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         }
         if v < 8 {
             conn.execute_batch(SCHEMA_V8)?;
+        }
+        if v < 9 {
+            conn.execute_batch(SCHEMA_V9)?;
+        }
+        if v < 10 {
+            conn.execute_batch(SCHEMA_V10)?;
+        }
+        if v < 11 {
+            conn.execute_batch(SCHEMA_V11)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
     })();

@@ -55,7 +55,7 @@ pub fn cls_ru(id: &str) -> &'static str {
 }
 
 /// Short context of the camera for the question (English: small models follow it best).
-fn role_context(role: &str) -> &'static str {
+pub fn role_context(role: &str) -> &'static str {
     match role {
         "coop" => "the camera watches a chicken coop: hens and chickens live there (answer \"bird\" for them); the question is whether a predator came",
         "trap" => "the camera watches the ground in a cellar or a shed, often at night; traps, boxes, wires and logs lie there and are objects, not animals",

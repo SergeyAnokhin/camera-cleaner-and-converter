@@ -72,7 +72,7 @@ function cvLiveHtml() {
     : c.error ? `❌ ${esc(c.error)}` : `✅ Последний запуск закончен ${ftime(c.finished)}: заменено ${int(x.done || 0)}, сухих ${int(x.dry || 0)}, без выгоды ${int(x.kept || 0)}, уже H.265 ${int(x.hevc || 0)}, битых ${int(x.bad || 0)}, ошибок ${int(x.errors || 0)}`;
   return `<div class="hint ${c.error ? "bad" : c.running ? "" : "ok"}">${head}${x.in_bytes ? `<br>Объём: было ${fb(x.in_bytes)} → стало ${fb(x.out_bytes)} (−${fb(x.in_bytes - x.out_bytes)}, ${pct(x.in_bytes - x.out_bytes, x.in_bytes)})` : ""}</div>
     ${units ? `<table class="mini"><tr><th>Эпоха</th><th></th><th class="n">Клипов</th><th class="n">Сбоев</th><th>Последнее</th></tr>${units}</table>` : ""}
-    ${notes ? `<ul class="muted" style="font-size:12px">${notes}</ul>` : ""}`;
+    ${notes ? `<ul class="muted" style="font-size:.8125rem">${notes}</ul>` : ""}`;
 }
 
 function cvQualityRow(e) {
@@ -94,7 +94,7 @@ function cvSamplesHtml(e) {
   return `<div class="samples">${e.samples.map((s) => `<div class="sample">
     ${s.img ? `<div class="pair"><img loading="lazy" src="/api/convert/frame?id=${s.id}&which=a" title="до"><img loading="lazy" src="/api/convert/frame?id=${s.id}&which=b" title="после"></div>` : ""}
     <div><span class="mono">${esc(s.path)}</span><br>${cvBadge(s.state === "ok" ? "trial" : s.state)} ${s.new_size != null ? `${fb(s.size)} → <b>${fb(s.new_size)}</b> (−${nf(100 * (s.saving || 0), 0)} %)` : fb(s.size)}${s.w ? ` · ${s.w}×${s.h}${s.ow && s.ow !== s.w ? ` → ${s.ow}×${s.oh}` : ""}` : ""}${s.ssim != null ? ` · SSIM ${nf(s.ssim, 3)}` : ""}${s.secs ? ` · ${nf(s.secs, 1)} с` : ""}${s.err ? `<br><small class="muted">${esc(s.err)}</small>` : ""}</div></div>`).join("")}</div>
-    <p class="muted" style="font-size:12px">Слева «до», справа «после» (середина клипа). Пробные пережатия идут только на копиях во временной папке ПК: на шаре ничего не меняется.</p>`;
+    <p class="muted" style="font-size:.8125rem">Слева «до», справа «после» (середина клипа). Пробные пережатия идут только на копиях во временной папке ПК: на шаре ничего не меняется.</p>`;
 }
 
 function cvForecastHtml(e) {
@@ -111,9 +111,9 @@ function cvRender() {
   const toolsBad = !CV.ffmpeg.ok || !CV.ffprobe.ok;
   view.innerHTML = `
     <h2>🎞️ Конвертер H.265</h2>
-    <p class="sub">Оставшееся после чистки пережимается в H.265. Оригинал не удаляется: он уходит в карантин (тот же журнал и возврат, что у чистки), а на его место встаёт проверенный файл с тем же именем и временем.</p>
+    <p class="sub">Оставшееся после чистки пережимается в H.265. Оригинал не удаляется: он уходит в карантин. <span class="adv muted">На его место встаёт проверенный файл с тем же именем и временем.</span></p>
     ${live ? `<div class="hint bad">🔴 <b>Боевой режим включён</b> (в ⚙️ Настройках): кнопка «Запустить» заменяет файлы на шаре; оригиналы уходят в «${esc(CV.quarantine_dir)}».</div>`
-      : `<div class="hint warn">🧪 <b>Сухой прогон</b> (режим по умолчанию): клип копируется на ПК, пережимается и проверяется во временной папке; на шаре ничего не создаётся, не меняется и не двигается. Боевой режим включается <b>только</b> в <a href="#/settings">⚙️ Настройках</a>.</div>`}
+      : `<div class="hint warn">🧪 <b>Сухой прогон</b> (режим по умолчанию): на шаре ничего не создаётся, не меняется и не двигается. Боевой режим включается <b>только</b> в <a href="#/settings">⚙️ Настройках</a>.</div>`}
     ${toolsBad ? `<div class="hint bad">❌ ${!CV.ffmpeg.ok ? "ffmpeg: " + esc(CV.ffmpeg.error) : ""} ${!CV.ffprobe.ok ? "ffprobe: " + esc(CV.ffprobe.error) : ""} — укажите пути в <a href="#/settings">⚙️ Настройках</a>.</div>` : ""}
     ${!cams.length ? `<div class="hint warn">📍 Нет камер с эпохами. Конвертер работает по эпохам (у каждой своё качество): выполните этапы «Индекс» и «Эпохи» на экране <a href="#/stages">🧭 Этапы</a>.</div>` : ""}
     <div class="kpis">
@@ -209,7 +209,7 @@ document.addEventListener("click", async (ev) => {
       case "cstart":
       case "cstartall": {
         const live = CV.settings.live;
-        if (live && !confirm("БОЕВОЙ режим: файлы на шаре будут заменены пережатыми, оригиналы уйдут в карантин (их можно вернуть). Запустить?")) return;
+        if (live && !(await uxAsk({ title: "Запустить пережатие по-настоящему?", what: "Файлы на шаре будут заменены пережатыми (H.265), оригиналы уйдут в карантин.", undo: "Да: пока карантин не очищен, оригиналы можно вернуть на экране «Корзина».", ok: "Запустить" }))) return;
         await api("/api/convert/start", b.dataset.m6 === "cstart" && !live ? { limit: 20 } : {});
         lastRunning = true; await poll(); break;
       }
@@ -231,7 +231,9 @@ document.addEventListener("click", async (ev) => {
       case "mconvert": {
         if (CV === null) CV = await api("/api/convert/overview");
         const live = CV.settings.live;
-        if (!confirm(live ? "БОЕВОЙ режим конвертера: новые клипы будут заменены пережатыми, оригиналы уйдут в карантин. Запустить?" : "Сухой прогон пережатия новых клипов: на шаре ничего не меняется. Запустить?")) return;
+        if (!(await uxAsk(live
+          ? { title: "Пережать новые клипы по-настоящему?", what: "Новые клипы будут заменены пережатыми, оригиналы уйдут в карантин.", undo: "Да: пока карантин не очищен, оригиналы можно вернуть на экране «Корзина».", ok: "Запустить" }
+          : { title: "Сухой прогон пережатия", what: "Пробное пережатие новых клипов.", undo: "На шаре ничего не меняется, возвращать нечего.", ok: "Запустить сухой прогон" }))) return;
         await api("/api/monthly/convert", {});
         lastRunning = true; await poll(); break;
       }
@@ -285,7 +287,7 @@ function mnLiveHtml() {
   const running = j && j.running;
   const head = running ? `⏳ Идёт прогон «Раз в месяц» · ${esc(j.step || "")}` : last.state === "error" ? `❌ Последний прогон остановился с ошибкой: ${esc((j && j.error) || "см. шаги")}` : last.state === "stopped" ? "⏸️ Последний прогон остановлен" : `✅ Последний прогон закончен ${ftime(last.finished)}`;
   return `<div class="hint ${running ? "" : last.state === "error" ? "bad" : last.state === "stopped" ? "warn" : "ok"}">${head}</div>${mnStepsHtml(last.steps)}
-    ${j && j.notes && j.notes.length ? `<ul class="muted" style="font-size:12px">${j.notes.slice(-6).map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}`;
+    ${j && j.notes && j.notes.length ? `<ul class="muted" style="font-size:.8125rem">${j.notes.slice(-6).map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}`;
 }
 
 function mnPlanHtml() {
@@ -303,13 +305,13 @@ function mnPlanHtml() {
     </div>
     <table><tr><th>Камера</th><th>Новые клипы с</th><th class="n">Клипов</th><th class="n">Объём</th><th class="n">К анализу</th><th class="n">Мусор (оценка)</th><th class="n">Пережатие новых</th></tr>${rows}</table>
     ${fresh.length ? `<p class="muted">Не анализировались и в прогон не входят (${fresh.length}): ${fresh.map((c) => esc(c.name)).join(", ")} — для них сначала обычный путь: профиль → движение → блоки.</p>` : ""}
-    <p class="muted" style="font-size:12px">Оценка по скорости прошлых прогонов (пока их не было — по замерам этапов) и доле мусора на вашем архиве; сам индекс может найти больше клипов, чем известно сейчас. Камеры «не анализировалась» не участвуют: для них сначала обычный путь (профиль → движение → блоки).</p>
+    <p class="muted" style="font-size:.8125rem">Оценка по скорости прошлых прогонов (пока их не было — по замерам этапов) и доле мусора на вашем архиве; сам индекс может найти больше клипов, чем известно сейчас. Камеры «не анализировалась» не участвуют: для них сначала обычный путь (профиль → движение → блоки).</p>
     <div class="toolbar">
       <button class="primary" data-m6="mstart" ${running || (CJOB && CJOB.running) ? "disabled" : ""}>📅 Запустить «Раз в месяц»</button>
       <label title="Облако спросит о спорных клипах только если оно включено в настройках, хватает бюджета и эпоха не детская"><input type="checkbox" id="mn-cloud" ${P.cloud_mode === "on" ? "" : "disabled"}> спрашивать и облако (режим: ${esc(P.cloud_mode)})</label>
       <button data-m6="mplan">🔄 Пересчитать план</button>
     </div>
-    <p class="muted" style="font-size:12px">Прогон только читает шару: индекс → кадры новых дней → проверка сцены → движение → люди и звери → Ollama → блоки. Эпоха по умолчанию продолжается; если кадры новых дней сильно другие, камера пропускается и вы увидите «возможно, новая эпоха». Ничего не удаляется и не заменяется: блоки ждут вашего решения, пережатие — отдельная кнопка после чистки.</p>`;
+    <p class="muted" style="font-size:.8125rem">Прогон только читает шару: индекс → кадры новых дней → проверка сцены → движение → люди и звери → Ollama → блоки. Эпоха по умолчанию продолжается; если кадры новых дней сильно другие, камера пропускается и вы увидите «возможно, новая эпоха». Ничего не удаляется и не заменяется: блоки ждут вашего решения, пережатие — отдельная кнопка после чистки.</p>`;
 }
 
 function mnCardHtml() {
@@ -325,7 +327,7 @@ function mnCardHtml() {
     <div class="kpis">
       ${kpi(int(T.clips), "🎞️ новых клипов", fb(T.bytes))}
       ${kpi(fb(T.junk_bytes), "🗑️ предложено к удалению из новых", `${int(T.junk_clips)} клипов`, T.junk_clips ? "" : "dim")}
-      ${kpi(C.waiting.blocks ? fb(C.waiting.bytes) : "—", "⏳ всего ждёт решения", `${int(C.waiting.blocks)} блоков · <a href="#/">к списку на «Обзоре»</a>`, C.waiting.blocks ? "" : "dim")}
+      ${kpi(C.waiting.blocks ? fb(C.waiting.bytes) : "—", "⏳ всего ждёт решения", `${int(C.waiting.blocks)} блоков · <a href="#/decide">к списку блоков</a>`, C.waiting.blocks ? "" : "dim")}
       ${kpi(int(C.waiting.findings.unsure), "❓ спорных", `находок: 👤 ${int(C.waiting.findings.people)} · 🐾 ${int(C.waiting.findings.animals)} · <a href="#/findings">открыть</a>`, C.waiting.findings.unsure ? "" : "dim")}
       ${kpi(C.outdated.clips ? int(C.outdated.clips) : "0", "♻️ устарело по версии методики", C.outdated.clips ? `клипов в ${int(C.outdated.epochs)} эпохах — не трогал; <a href="#/learn">🧠 пересчёт кнопкой</a>` : "всё актуально", C.outdated.clips ? "" : "dim")}
     </div>
@@ -339,7 +341,7 @@ function mnCardHtml() {
 function mnRender() {
   view.innerHTML = `
     <h2>📅 Раз в месяц</h2>
-    <p class="sub">Инкрементальный режим: обрабатываются только клипы, появившиеся после прошлого прогона. Старые результаты не пересчитываются (по хэшам), устаревшее по версии методики не трогается без вашей кнопки. Консольный вариант: <span class="mono">camclean monthly</span>.</p>
+    <p class="sub">Раз в месяц обрабатываются только новые клипы: старые результаты не пересчитываются. Консольный вариант: <span class="mono">camclean monthly</span>.</p>
     <div id="mnlive">${mnLiveHtml()}</div>
     ${mnPlanHtml()}
     ${mnCardHtml()}`;
@@ -382,7 +384,7 @@ async function m6SettingsLoad() {
 
 async function cvSettingsSave() {
   const box = $("#cvset"), mode = $("#s-cmode").value;
-  if (mode === "live" && box.dataset.mode !== "live" && !confirm("Включить БОЕВОЙ режим конвертера? Пережатые файлы заменят оригиналы на шаре (оригиналы уйдут в карантин и их можно вернуть).")) return false;
+  if (mode === "live" && box.dataset.mode !== "live" && !(await uxAsk({ title: "Включить боевой режим конвертера?", what: "Пережатые файлы будут заменять оригиналы на шаре. Оригиналы уходят в карантин.", undo: "Да: пока карантин не очищен, оригиналы можно вернуть. Режим можно выключить в любой момент.", ok: "Включить" }))) return false;
   const list = (id) => $(id).value.split(",").map((x) => x.trim()).filter(Boolean);
   await api("/api/settings", { convert_mode: mode, convert_workers: Number($("#s-cwork").value), convert_threads: Number($("#s-cthr").value), convert_min_free_gib: Number($("#s-cfree").value), convert_min_age_hours: Number($("#s-cage").value), convert_run_hours: list("#s-crun"), convert_quiet_hours: list("#s-cquiet"), convert_legacy_profiles: $("#s-clegacy").value, ffprobe: $("#s-cprobe").value });
   box.dataset.mode = mode;

@@ -219,6 +219,24 @@ pub fn role_list() -> Value {
     Value::Array(ROLES.iter().map(|r| json!({ "id": r.0, "emoji": r.1, "label": r.2, "text": r.3 })).collect())
 }
 
+/// AI drafts of the camera's epochs by epoch id (none where the table does not exist yet).
+fn drafts(conn: &Connection, camera_id: i64) -> std::collections::HashMap<i64, Value> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(mut st) = conn.prepare("SELECT d.epoch_id,d.role,d.name,d.zones,d.source,d.note,d.created FROM epoch_drafts d JOIN epochs e ON e.id=d.epoch_id WHERE e.camera_id=?1") else { return out };
+    let rows = st.query_map([camera_id], |r| {
+        Ok((r.get::<_, i64>(0)?, json!({ "role": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?, "zones": serde_json::from_str::<Value>(&r.get::<_, String>(3)?).unwrap_or(json!([])), "source": r.get::<_, String>(4)?, "note": r.get::<_, String>(5)?, "created": r.get::<_, i64>(6)? })))
+    });
+    if let Ok(rows) = rows {
+        out.extend(rows.flatten());
+    }
+    out
+}
+
+/// Throws the draft of an epoch away (accepted, saved over, or rejected).
+pub fn clear_draft(conn: &Connection, epoch_id: i64) {
+    let _ = conn.execute("DELETE FROM epoch_drafts WHERE epoch_id=?1", [epoch_id]);
+}
+
 /// Everything the timeline screen of one camera needs.
 pub fn timeline(conn: &Connection, camera_id: i64) -> rusqlite::Result<Value> {
     let (name, files, bytes): (String, i64, i64) = conn.query_row("SELECT name,files,bytes FROM cameras WHERE id=?1", [camera_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -233,6 +251,7 @@ pub fn timeline(conn: &Connection, camera_id: i64) -> rusqlite::Result<Value> {
     let (thr_across, thr_drop) = scene::thresholds(&gaps, level);
 
     let rows = load_epochs(conn, camera_id)?;
+    let drafts = drafts(conn, camera_id);
     let (first, last) = span.unwrap_or((0, 0));
     let mut epochs = Vec::new();
     for (i, e) in rows.iter().enumerate() {
@@ -262,7 +281,7 @@ pub fn timeline(conn: &Connection, camera_id: i64) -> rusqlite::Result<Value> {
             "clips": clips, "bytes": ebytes, "name": e.name, "role": e.role, "note": e.note, "no_cloud": e.no_cloud, "cloud_ok": e.cloud_ok,
             "cloud_allowed": cloud_allowed(&e.role, e.no_cloud, e.cloud_ok), "confirmed": e.confirmed || i == 0, "origin": e.origin,
             "zones": serde_json::from_str::<Value>(&e.zones).unwrap_or(json!([])), "frames": frames, "samples": samples,
-            "boundary": boundary, "score": e.score,
+            "boundary": boundary, "score": e.score, "draft": drafts.get(&e.id).cloned().unwrap_or(Value::Null),
         }));
     }
     let curve: Vec<Value> = gaps.iter().map(|g| json!([g.day, round3(g.across), round3(g.adj)])).collect();
@@ -661,6 +680,23 @@ mod tests {
         assert!(cloud_allowed("garden", false, false));
         assert!(!cloud_allowed("room", false, false), "rooms need consent");
         assert!(cloud_allowed("room", false, true));
+    }
+
+    #[test]
+    fn an_ai_draft_is_shown_apart_and_leaves_the_epoch_alone() {
+        let conn = mem();
+        assert!(drafts(&conn, 1).is_empty(), "no drafts table yet: nothing, and no error");
+        conn.execute_batch("CREATE TABLE epoch_drafts (epoch_id INTEGER PRIMARY KEY, role TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', zones TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL);").unwrap();
+        let id = split(&conn, 1, 150).unwrap();
+        conn.execute("INSERT INTO epoch_drafts VALUES(?1,'garden','двор','[{\"kind\":\"noise\",\"points\":[[0,0],[1,0],[1,1]]}]','claude','note',5)", [id]).unwrap();
+        let d = drafts(&conn, 1);
+        assert_eq!(d[&id]["name"], "двор");
+        assert_eq!(d[&id]["source"], "claude");
+        assert_eq!(d[&id]["zones"][0]["kind"], "noise");
+        let e = load_epochs(&conn, 1).unwrap().into_iter().find(|e| e.id == id).unwrap();
+        assert_eq!((e.name.as_str(), e.zones.as_str()), ("", "[]"), "the epoch itself is not touched");
+        clear_draft(&conn, id);
+        assert!(drafts(&conn, 1).is_empty());
     }
 
     #[test]

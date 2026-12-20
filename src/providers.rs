@@ -17,6 +17,8 @@ pub struct Reply {
     pub tokens_out: i64,
     pub cost_eur: f64,
     pub ms: i64,
+    /// The model the server says answered (Gemini `modelVersion`, Ollama `model`); what a model says about itself in its text is not it.
+    pub model_seen: String,
 }
 
 pub trait Provider: Send + Sync {
@@ -26,7 +28,19 @@ pub trait Provider: Send + Sync {
     /// True when the picture leaves this PC: such a provider is only reached through
     /// `escalate::ask_checked`, which re-checks every clip's epoch first.
     fn is_cloud(&self) -> bool;
-    fn ask(&self, jpeg: &[u8], prompt: &str) -> Result<Reply, String>;
+    /// Asks with the answer format of the clip question (`ai::schema`).
+    fn ask(&self, jpeg: &[u8], prompt: &str) -> Result<Reply, String> {
+        self.ask_json(jpeg, prompt, &Formats { standard: ai::schema(), gemini: ai::schema_gemini() })
+    }
+    /// Asks with an answer format of the caller (the zone question has its own).
+    fn ask_json(&self, jpeg: &[u8], prompt: &str, formats: &Formats) -> Result<Reply, String>;
+}
+
+/// One answer format in the two dialects: standard JSON Schema (Ollama `format`) and the
+/// OpenAPI subset of Gemini's `responseSchema`.
+pub struct Formats {
+    pub standard: Value,
+    pub gemini: Value,
 }
 
 pub fn agent(timeout: Duration) -> ureq::Agent {
@@ -182,14 +196,14 @@ impl Provider for Ollama {
     fn is_cloud(&self) -> bool {
         false
     }
-    fn ask(&self, jpeg: &[u8], prompt: &str) -> Result<Reply, String> {
+    fn ask_json(&self, jpeg: &[u8], prompt: &str, formats: &Formats) -> Result<Reply, String> {
         let t0 = Instant::now();
         let mut options = json!({ "temperature": 0, "num_ctx": 4096 });
         if self.cfg.threads > 0 {
             options["num_thread"] = json!(self.cfg.threads);
         }
         let mut body = json!({
-            "model": self.cfg.model, "stream": false, "keep_alive": "15m", "format": ai::schema(), "options": options,
+            "model": self.cfg.model, "stream": false, "keep_alive": "15m", "format": formats.standard, "options": options,
             "messages": [{ "role": "user", "content": prompt, "images": [b64(jpeg)] }],
         });
         if self.thinks {
@@ -202,6 +216,7 @@ impl Provider for Ollama {
             tokens_out: v.get("eval_count").and_then(Value::as_i64).unwrap_or(0),
             cost_eur: 0.0,
             ms: t0.elapsed().as_millis() as i64,
+            model_seen: v.get("model").and_then(Value::as_str).unwrap_or("").to_string(),
         })
     }
 }
@@ -272,10 +287,10 @@ impl Gemini {
 
 /// The generateContent request for one grid picture (the same body for the synchronous call and
 /// for a request inside a batch).
-fn generate_body(jpeg: &[u8], prompt: &str) -> Value {
+fn generate_body(jpeg: &[u8], prompt: &str, schema: &Value) -> Value {
     json!({
         "contents": [{ "role": "user", "parts": [{ "text": prompt }, { "inline_data": { "mime_type": "image/jpeg", "data": b64(jpeg) } }] }],
-        "generationConfig": { "temperature": 0, "responseMimeType": "application/json", "responseSchema": ai::schema_gemini(), "maxOutputTokens": 2048 },
+        "generationConfig": { "temperature": 0, "responseMimeType": "application/json", "responseSchema": schema, "maxOutputTokens": 2048 },
     })
 }
 
@@ -301,7 +316,7 @@ impl Gemini {
         } else {
             text
         };
-        Reply { text, tokens_in: tin, tokens_out: tout, cost_eur: cost, ms }
+        Reply { text, tokens_in: tin, tokens_out: tout, cost_eur: cost, ms, model_seen: v.get("modelVersion").and_then(Value::as_str).unwrap_or("").to_string() }
     }
 
     fn scrub(&self, e: String) -> String {
@@ -323,10 +338,10 @@ impl Provider for Gemini {
     fn is_cloud(&self) -> bool {
         true
     }
-    fn ask(&self, jpeg: &[u8], prompt: &str) -> Result<Reply, String> {
+    fn ask_json(&self, jpeg: &[u8], prompt: &str, formats: &Formats) -> Result<Reply, String> {
         let t0 = Instant::now();
         let url = format!("{}/v1beta/models/{}:generateContent", self.base(), self.cfg.model);
-        let v = post_json(&agent(Duration::from_secs(self.cfg.timeout_secs.max(20))), &url, &[("x-goog-api-key", &self.key)], &generate_body(jpeg, prompt)).map_err(|e| self.scrub(e))?;
+        let v = post_json(&agent(Duration::from_secs(self.cfg.timeout_secs.max(20))), &url, &[("x-goog-api-key", &self.key)], &generate_body(jpeg, prompt, &formats.gemini)).map_err(|e| self.scrub(e))?;
         Ok(self.read_reply(&v, t0.elapsed().as_millis() as i64, 1.0))
     }
 }
@@ -392,7 +407,8 @@ impl Gemini {
     /// Queues the requests as one batch job; returns its name (`batches/...`). Pictures travel
     /// inline in the call: the caller keeps the total under `escalate::BATCH_MAX_BYTES`.
     pub fn batch_submit(&self, display_name: &str, reqs: &[BatchReq]) -> Result<String, String> {
-        let list: Vec<Value> = reqs.iter().map(|r| json!({ "request": generate_body(&r.jpeg, &r.prompt), "metadata": { "key": r.key } })).collect();
+        let schema = ai::schema_gemini();
+        let list: Vec<Value> = reqs.iter().map(|r| json!({ "request": generate_body(&r.jpeg, &r.prompt, &schema), "metadata": { "key": r.key } })).collect();
         let body = json!({ "batch": { "display_name": display_name, "input_config": { "requests": { "requests": list } } } });
         let url = format!("{}/v1beta/models/{}:batchGenerateContent", self.base(), self.cfg.model);
         let v = post_json(&agent(Duration::from_secs(self.cfg.timeout_secs.max(180))), &url, &[("x-goog-api-key", &self.key)], &body).map_err(|e| self.scrub(e))?;

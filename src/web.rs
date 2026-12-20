@@ -111,12 +111,19 @@ fn page(content_type: &'static str, body: &'static str) -> Response {
 pub fn router(app: Shared) -> Router {
     Router::new()
         .route("/", get(|| async { page("text/html; charset=utf-8", include_str!("../ui/index.html")) }))
+        .route("/uxsize.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/uxsize.js")) }))
+        .route("/home.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/home.js")) }))
+        .route("/cams.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/cams.js")) }))
+        .route("/confirm.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/confirm.js")) }))
+        .route("/bridge.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/bridge.js")) }))
         .route("/app.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/app.js")) }))
         .route("/m2.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/m2.js")) }))
         .route("/m3.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/m3.js")) }))
         .route("/m4.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/m4.js")) }))
         .route("/m5.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/m5.js")) }))
         .route("/m6.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/m6.js")) }))
+        .route("/ailog.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/ailog.js")) }))
+        .route("/review.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/review.js")) }))
         .route("/backup.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/backup.js")) }))
         .route("/guide.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/guide.js")) }))
         .route("/aistatus.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/aistatus.js")) }))
@@ -132,6 +139,11 @@ pub fn router(app: Shared) -> Router {
         .route("/api/check-root", get(check_root))
         .route("/api/guide-done", post(guide_done))
         .merge(crate::epochs_api::routes())
+        .merge(crate::zones_api::routes())
+        .merge(crate::exchange_api::routes())
+        .merge(crate::events_api::routes())
+        .merge(crate::review_api::routes())
+        .merge(crate::ailog_api::routes())
         .merge(crate::stage_api::routes())
         .merge(crate::ai_api::routes())
         .merge(crate::ai_status::routes())
@@ -151,7 +163,9 @@ async fn overview(State(app): State<Shared>) -> ApiResult {
     let data = with_db(&app, |conn| {
         let mut st = conn.prepare(
             "SELECT name,state,files,bytes,first_ts,last_ts,mtime_files,other_files,other_bytes,active_days,
-                    dense_hours,dense_bytes,night_bytes,missing_files,scanned_at,scan_secs,last_error,dense_clips
+                    dense_hours,dense_bytes,night_bytes,missing_files,scanned_at,scan_secs,last_error,dense_clips,id,
+                    coalesce((SELECT max(day) FROM epoch_days d WHERE d.camera_id=cameras.id AND d.state=1 AND d.sat>=6.0 AND d.bright>=25.0),
+                             (SELECT max(day) FROM epoch_days d WHERE d.camera_id=cameras.id AND d.state=1))
              FROM cameras ORDER BY bytes DESC",
         )?;
         let cameras: Vec<Value> = st
@@ -165,6 +179,7 @@ async fn overview(State(app): State<Shared>) -> ApiResult {
                     "night_bytes": r.get::<_, i64>(12)?, "missing_files": r.get::<_, i64>(13)?,
                     "scanned_at": r.get::<_, Option<i64>>(14)?, "scan_secs": r.get::<_, Option<f64>>(15)?,
                     "last_error": r.get::<_, Option<String>>(16)?, "dense_clips": r.get::<_, i64>(17)?,
+                    "id": r.get::<_, i64>(18)?, "frame_day": r.get::<_, Option<i64>>(19)?,
                 }))
             })?
             .collect::<Result<_, _>>()?;
