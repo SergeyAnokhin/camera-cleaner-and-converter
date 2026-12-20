@@ -1,0 +1,21 @@
+# build
+/target/
+
+# household data: frames, profiles, research, local config (never on GitHub)
+/local/
+/CLAUDE.local.md
+/camclean.toml
+/data/
+/cache/
+/profiles/
+/backup/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# models and secrets
+/models/
+*.onnx
+*.pt
+.env
+*.key

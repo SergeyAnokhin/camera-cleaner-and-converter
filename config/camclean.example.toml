@@ -1,0 +1,79 @@
+# Copy to camclean.toml (git-ignored) and adjust.
+
+[archive]
+root = '\\nas\Camera'            # SMB share with one folder per camera
+quarantine = "_camclean_quarantine"  # folder inside root; approved junk is moved here
+purge_after_days = 7
+
+[cleanup]
+mode = "dry"                       # "dry" = approval only checks (nothing is moved); "live" = move to quarantine
+auto_purge = false                 # true: purge quarantine batches by themselves after purge_after_days (live only)
+
+[storage]
+db = "data/camclean.sqlite"
+cache = "cache"                    # day frames, thumbnails, previews (local disk)
+profiles = "profiles"              # epoch profiles <camera>.toml are written here (git-ignored)
+backups = "backup"                 # backups of everything typed in by hand (git-ignored); put it on another disk if you can
+auto_backup = true                 # a copy by itself, at most every 6 hours and only when something changed (last 30 kept)
+
+[tools]
+ffmpeg = "ffmpeg"                  # name from PATH or a full path
+ffprobe = ""                       # empty = next to ffmpeg
+
+[resources]
+workers = 2                        # parallel ffmpeg/analysis jobs
+priority = "below_normal"
+quiet_hours = []                   # e.g. ["09:00-18:00"] -> 1 worker only
+prevent_sleep = true
+
+[ui]
+listen = "127.0.0.1:8737"
+open_browser = true
+
+[ai]
+budget_eur = 10.0                  # hard cap for cloud spending over the whole archive
+order = ["ollama", "gemini"]       # cheapest first
+never_cloud_roles = ["nursery"]    # enforced at send time; rooms/street need the epoch's consent
+cloud = "dry"                      # off | dry (grids and forecast only, nothing sent) | on
+cloud_people = false               # clips where YOLO suspects a person stay local
+min_conf = 0.6                     # weaker answers do not change the verdict
+
+[ai.ollama]
+enabled = true
+url = "http://127.0.0.1:11434"
+model = "qwen2.5vl:3b"             # any installed vision model works
+threads = 4                        # CPU threads for Ollama, 0 = Ollama decides
+timeout_secs = 900
+
+[ai.gemini]
+model = "gemini-2.5-flash-lite"
+url = "https://generativelanguage.googleapis.com"
+key_env = "GEMINI_API_KEY"         # the key itself never goes into this file
+key_file = ""                      # or a file outside git, e.g. "local/gemini.key"
+usd_in_per_m = 0.10                # price per 1M input tokens, USD
+usd_out_per_m = 0.40               # price per 1M output tokens, USD
+eur_per_usd = 0.95
+timeout_secs = 120
+batch = true                       # cloud = "on": send through Google's Batch API: about half the price, the answer comes later (within 24 h, usually sooner)
+batch_discount = 0.5               # share of the normal price a batch costs (used for the forecast and the budget reserve)
+
+[convert]                          # stage M6: re-encode what is left to H.265
+mode = "dry"                       # "dry" = copy, encode and verify locally, the share is not touched; "live" = replace (original -> quarantine)
+workers = 1                        # parallel encodes
+threads = 0                        # x265 threads per encode, 0 = cores / workers
+min_free_gib = 100                 # stop when the share volume has less free space (0 = off)
+min_age_hours = 48                 # younger clips are left alone
+min_size_kib = 64                  # smaller clips are skipped
+min_saving_pct = 10.0              # otherwise the original stays (kept)
+min_ssim = 0.80                    # sanity guard on sample frames
+crf = 28                           # default quality of an epoch without its own
+preset = "medium"
+scale_height = 0                   # 0 = keep the resolution
+audio = "copy"                     # copy | aac | none
+run_hours = []                     # e.g. ["22:00-07:00"]: the job waits outside these hours
+quiet_hours = []                   # e.g. ["09:00-18:00"]: 1 encode, 2 threads
+legacy_profiles = ""               # old converter's camera-profiles.json (per-camera quality to import)
+legacy_journal = ""                # old converter's local convert.sqlite (the copy on the share is read automatically)
+journal_dir = "_h265-journal"
+tmp = "cache/convert"
+trial_clips = 8

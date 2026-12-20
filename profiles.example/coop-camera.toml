@@ -1,0 +1,16 @@
+# Example: chickens are background; keep people and predators, plus one clip per day.
+camera = "CoopCam"
+
+[[epoch]]
+name = "chicken coop"
+from = "2023-03-01"
+to = "2023-09-30"
+role = "coop"
+
+[epoch.detect]
+keep = ["person", "fox", "weasel", "rat", "cat", "dog"]
+background = ["bird", "chicken"]   # never a reason to keep a clip
+escalate_unknown_animals = true    # YOLO has no fox/weasel class -> ask AI (within budget)
+
+[epoch.thinning]
+keep_most_active_every_minutes = 1440   # one most active clip per day

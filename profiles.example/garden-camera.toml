@@ -1,0 +1,29 @@
+# Example camera profile. The program writes real ones to profiles/ (git-ignored) after every edit
+# in the "Epochs" screen; parameters of later stages ([epoch.motion], [epoch.detect]) are added in M2+.
+camera = "GardenCam"
+
+[[epoch]]
+name = "back garden, path view"
+from = "2018-05-01"
+to = "2024-09-30"
+role = "garden"                    # nursery | garden | coop | trap | room | blocked | test | street | other
+cloud_ai = true                    # false for the nursery role and for epochs banned in the UI
+boundary_confirmed = true          # the user confirmed the start of this epoch
+clips = 52707                      # clips and bytes in the epoch (from the index, for orientation)
+bytes = 85990000000
+
+# zones are drawn in the UI; polygons in relative coordinates 0..1 (x to the right, y down)
+[[epoch.zone]]
+kind = "plausible"                 # people/animals may appear here
+points = [[0.0, 0.55], [0.6, 0.35], [0.75, 1.0], [0.0, 1.0]]
+
+[[epoch.zone]]
+kind = "noise"                     # only noise here: fig leaves in front of the lens
+points = [[0.6, 0.0], [1.0, 0.0], [1.0, 1.0], [0.7, 1.0]]
+
+# M2+ (planned):
+# [epoch.motion]
+# noise_mask_window_days = 7       # vegetation grows: rebuild the mask weekly
+# noise_mask_min_share = 0.30      # pixel moved in >=30% of clips -> noise
+# static_threshold = 0.003         # changed share outside mask
+# night_threshold_factor = 2.0
