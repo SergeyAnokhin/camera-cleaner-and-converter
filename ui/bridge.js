@@ -13,6 +13,88 @@ const BR_KIND = { epochs: "🗺️ Роли и зоны", report: "📊 Отчё
 const BR_ACTION = { keep: ["✅", "оставить границу"], merge: ["🔗", "склеить с предыдущей эпохой"], move: ["↔️", "сдвинуть дату"] };
 const BR_CAUSE = { camera_moved: "📷 камеру сдвинули", scene_changed: "🏞️ другая сцена", object_changed: "📦 предмет", light_or_season: "🌤️ свет или сезон", lens_or_weather: "🌫️ объектив или погода", ir_switch: "🌙 ИК ↔ цвет", unclear: "❔ неясно" };
 const BR_ROW = { new: "", draft: '<span class="badge">📝 черновик</span>', accepted: '<span class="badge ok">✅ принято</span>', rejected: '<span class="badge">🚫 отклонено</span>', gone: '<span class="badge warn" title="Эпоха или её граница изменились после подготовки пакета">⚠️ граница уже изменилась</span>' };
+// ---------- the sheet "Эти кадры уйдут в облако" (rooms and the nursery) ----------
+// Rooms and the nursery go to a cloud model (Claude Code, Gemini) only as frames where the check on this PC found nobody, and only
+// after the user looks at them here and presses "Отправить". The server asks the same question again at the moment of sending.
+const ES_STATUS = { unchecked: ["⏳", "кадры ещё не проверены"], ok: ["🫥", "пустые кадры найдены, нужно подтвердить"], approved: ["✅", "кадры подтверждены"], not_enough: ["🚫", "почти всегда кто-то в кадре"], no_model: ["⚠️", "нет модели проверки"] };
+
+function emptyBlockHtml(st) {
+  if (st.policy === "deny") return `<span class="muted">🔒 в облако нельзя: ${esc(st.reason || "запрещено")}</span>`;
+  if (st.policy !== "empty_only") return '<span class="muted">для этой роли проверка не нужна</span>';
+  const [ic] = ES_STATUS[st.status] || ["", ""];
+  return `${ic} ${esc(st.text)}<br><small class="muted">дневных цветных кадров: ${int(st.day_frames)} · прошли проверку: <b>${int(st.passed)}</b> (нужно не меньше ${st.need}) · порог человека ${st.conf}, проходов ${st.passes}</small>
+    <div class="toolbar"><button data-act="eempcheck">🔍 Проверить кадры</button><button data-act="eempsheet" ${st.passed >= st.need ? "" : "disabled"}>📋 Листок «уйдут в облако»</button><span class="muted" id="e-empmsg"></span></div>`;
+}
+
+// ids: epochs of a room / the nursery; labels: {id: "эпоха с 2025-01-01"}. Resolves to a Set of the epochs the user confirmed, or null if cancelled.
+function emptySheet(ids, what, labels) {
+  return new Promise((resolve) => {
+    const back = document.createElement("div");
+    back.className = "aimodal es-back";
+    back.innerHTML = `<div class="es-win" role="dialog" aria-label="Эти кадры уйдут в облако">
+      <h3>☁️ Эти кадры уйдут ${esc(what || "в облако")}</h3>
+      <p class="muted">Комнаты и детская: наружу идут <b>только кадры, на которых проверка на этом ПК не нашла людей</b> (весь кадр, четыре фрагмента, зеркало). Проверка может пропустить человека, поэтому посмотрите кадры сами: увидели человека, тень или что-то личное — уберите кадр крестиком.</p>
+      <div id="es-body"><p class="muted">⏳ Проверяю кадры на этом ПК. Это может занять до пары минут на эпоху…</p></div>
+      <div class="toolbar"><button class="primary" id="es-send" disabled>☁️ Отправить</button><button id="es-cancel">Отмена</button><span class="muted" id="es-msg"></span></div></div>`;
+    document.body.appendChild(back);
+    const secs = [];
+    let done = false;
+    const close = (v) => { if (done) return; done = true; document.removeEventListener("keydown", onKey); back.remove(); resolve(v); };
+    const onKey = (ev) => { if (ev.key === "Escape") close(null); };
+    document.addEventListener("keydown", onKey);
+    const body = back.querySelector("#es-body"), send = back.querySelector("#es-send"), msg = back.querySelector("#es-msg");
+    const ready = (s) => s.frames && s.kept.size >= s.need;
+    const render = () => {
+      body.innerHTML = secs.map((s, i) => {
+        const head = `<h4>${esc((labels && labels[s.id]) || "эпоха " + s.id)}</h4>`;
+        if (!s.frames) return `<div class="es-sec">${head}<p class="hint warn">🚫 ${esc(s.why)}</p></div>`;
+        const left = s.kept.size;
+        return `<div class="es-sec">${head}
+          <div class="es-grid">${s.frames.map((f) => `<figure class="es-fig ${s.kept.has(f.day) ? "" : "off"}" data-es="${i}" data-day="${f.day}">
+            <img src="/api/empty/${s.id}/frame/${f.day}" alt="" loading="lazy"><figcaption><span>${esc(f.date)}</span><button type="button" data-esx="${i}" data-day="${f.day}" title="${s.kept.has(f.day) ? "Убрать кадр" : "Вернуть кадр"}">${s.kept.has(f.day) ? "✕" : "↩"}</button></figcaption></figure>`).join("")}</div>
+          <p class="${ready(s) ? "muted" : "hint warn"}">Уйдёт кадров: <b>${left}</b> из ${s.frames.length}.${ready(s) ? "" : ` Нужно не меньше ${s.need}: эта эпоха не уйдёт.`}</p></div>`;
+      }).join("");
+      send.disabled = !secs.some(ready);
+    };
+    body.addEventListener("click", (ev) => {
+      const x = ev.target.closest("[data-esx]");
+      if (!x) return;
+      const s = secs[+x.dataset.esx], day = +x.dataset.day;
+      if (s.kept.has(day)) s.kept.delete(day); else s.kept.add(day);
+      render();
+    });
+    back.addEventListener("click", (ev) => { if (ev.target === back) close(null); });
+    back.querySelector("#es-cancel").addEventListener("click", () => close(null));
+    send.addEventListener("click", async () => {
+      send.disabled = true;
+      try {
+        const ok = new Set();
+        for (const s of secs.filter(ready)) {
+          await api(`/api/empty/${s.id}/approve`, { days: [...s.kept] });
+          ok.add(s.id);
+        }
+        close(ok);
+      } catch (er) { msg.textContent = "❌ " + er.message; send.disabled = false; }
+    });
+    (async () => {
+      for (let k = 0; k < ids.length && !done; k++) {
+        const id = ids[k];
+        msg.textContent = ids.length > 1 ? `эпоха ${k + 1} из ${ids.length}…` : "";
+        try {
+          let st = await api("/api/empty/" + id);
+          if (st.policy === "empty_only" && st.status === "unchecked") st = await api(`/api/empty/${id}/check`, {});
+          if (st.policy !== "empty_only") secs.push({ id, frames: null, why: st.reason || "для этой эпохи листок не нужен" });
+          else if (!st.frames.length || st.status === "not_enough" || st.status === "no_model") secs.push({ id, frames: null, why: st.text });
+          else secs.push({ id, frames: st.frames, kept: new Set(st.frames.map((f) => f.day)), need: st.need });
+        } catch (er) { secs.push({ id, frames: null, why: er.message }); }
+        if (!done) render();
+      }
+      msg.textContent = "";
+      if (!done && !secs.length) close(new Set());
+    })();
+  });
+}
+
 const brCount = (p) => (p.kind === "boundaries" ? `границ: ${int(p.boundaries || 0)}, камер: ${int(p.cameras || 0)}${p.parent ? " · второй круг" : ""}` : `эпох: ${int(p.epochs || 0)}`);
 
 const brSteps = (st) => ["📤 выгружен", "⏳ ждёт Claude", "📥 ответ пришёл", "✅ разобран"].map((t, i) => {
@@ -120,7 +202,7 @@ function brCandHtml(c) {
   const rows = c.epochs.map((e) => {
     const dis = !!e.excluded;
     return `<tr class="${dis ? "muted" : ""}"><td><input type="checkbox" data-brc="${e.id}" ${dis ? "disabled" : BR.sel.has(e.id) ? "checked" : ""}></td>
-      <td>эпоха с ${esc(e.from)}</td><td>${e.no_role ? '<span class="badge warn">без роли</span>' : roleBadge(e.role)}</td>
+      <td>эпоха с ${esc(e.from)}</td><td>${e.no_role ? '<span class="badge warn">без роли</span>' : roleBadge(e.role)}${e.empty && e.empty.policy === "empty_only" ? `<br><small class="muted" title="${esc(e.empty.text)}">${(ES_STATUS[e.empty.status] || [""])[0]} только пустые кадры: ${int(e.empty.passed)}/${e.empty.need}</small>` : ""}</td>
       <td>${BR_NEEDS[e.needs] || e.needs}</td><td class="n">${fb(e.bytes)}</td><td>${brEvidence(e)}</td><td>${alChip(e.alarm) || '<span class="muted">—</span>'}</td><td>${dis ? "🚫 " + esc(e.excluded) : ""}</td></tr>`;
   }).join("");
   const n = BR.sel.size;
@@ -137,16 +219,18 @@ function brCandHtml(c) {
 function brBoundCandHtml(c) {
   if (!c.cameras.length) return `<p class="muted">Пока нет камер хотя бы с двумя эпохами: сначала запустите этап «Эпохи».</p>`;
   const rows = c.cameras.map((x) => {
-    const dis = !x.boundaries;
+    const rooms = (x.empty_epochs || []).length;
+    const dis = !x.boundaries && !rooms;
     return `<tr class="${dis ? "muted" : ""}"><td><input type="checkbox" data-brb="${x.camera_id}" ${dis ? "disabled" : BR.bsel.has(x.camera_id) ? "checked" : ""}></td>
       <td><b>${esc(x.name)}</b></td><td class="n">${int(x.epochs)}</td><td class="n"><b>${int(x.boundaries)}</b></td>
-      <td>${x.skipped ? `🚫 ${int(x.skipped)}: ${esc((x.why || []).join("; "))}` : ""}</td></tr>`;
+      <td>${rooms ? `🫥 комнат или детских эпох: ${rooms}, перед отправкой покажу листок с пустыми кадрами<br>` : ""}${x.skipped ? `🚫 ${int(x.skipped)}: ${esc((x.why || []).join("; "))}` : ""}</td></tr>`;
   }).join("");
   const cams = c.cameras.filter((x) => BR.bsel.has(x.camera_id));
   const n = cams.reduce((a, x) => a + x.boundaries, 0);
+  const roomsSel = cams.reduce((a, x) => a + (x.empty_epochs || []).length, 0);
   return `<table><tr><th></th><th>Камера</th><th class="n">Эпох</th><th class="n">Границ в пакет</th><th>Не пойдёт</th></tr>${rows}</table>
-    <p class="${n > 60 ? "hint warn" : "muted"}">📦 В пакете: камер <b>${cams.length}</b>, границ <b>${n}</b>${n > 60 ? " — слишком много, не больше 60: выберите меньше камер" : ""}. Имена камер в пакет не пишутся (cam1, cam2…). Границы комнат, детской и эпох без роли не идут.</p>
-    <div class="toolbar"><button class="primary" data-br="bmake" ${n && n <= 60 ? "" : "disabled"}>📤 Подготовить пакет границ</button></div>`;
+    <p class="${n > 60 ? "hint warn" : "muted"}">📦 В пакете: камер <b>${cams.length}</b>, границ <b>${n}</b>${n > 60 ? " — слишком много, не больше 60: выберите меньше камер" : ""}. Имена камер в пакет не пишутся (cam1, cam2…). Комнаты и детская идут только пустыми кадрами с вашего листка; эпохи без роли не идут.</p>
+    <div class="toolbar"><button class="primary" data-br="bmake" ${(n || roomsSel) && n <= 60 ? "" : "disabled"}>📤 Подготовить пакет границ</button></div>`;
 }
 
 async function pBridge() {
@@ -211,8 +295,19 @@ document.addEventListener("click", async (e) => {
         const ids = [...BR.sel];
         const roleless = BR.cand.epochs.some((x) => ids.includes(x.id) && x.no_role);
         if (roleless && !BR.roleless) { toast("☝️ Отметьте подтверждение про эпохи без роли"); return; }
+        // rooms and the nursery: the sheet of checked empty frames first, only confirmed epochs go into the package
+        const rooms = ids.filter((id) => BR.cand.epochs.find((x) => x.id === id)?.empty?.policy === "empty_only");
+        let go = ids;
+        if (rooms.length) {
+          const labels = Object.fromEntries(BR.cand.epochs.map((x) => [x.id, "эпоха с " + x.from]));
+          const ok = await emptySheet(rooms, "в пакет для Claude Code", labels);
+          if (!ok) return;
+          go = ids.filter((id) => !rooms.includes(id) || ok.has(id));
+          if (!go.length) { toast("Пакет не создан: ни одна комната не подтверждена"); return; }
+          if (go.length < ids.length) toast(`ℹ️ Без подтверждения остались ${ids.length - go.length} эпох: они в пакет не пойдут`);
+        }
         b.disabled = true;
-        const p = await api("/api/exchange/create", { kind: "epochs", epoch_ids: ids, include_roleless: BR.roleless });
+        const p = await api("/api/exchange/create", { kind: "epochs", epoch_ids: go, include_roleless: BR.roleless });
         toast("📤 Пакет готов");
         $("#brlist").dataset.sig = ""; await brRefresh();
         BR.sel = new Set(); BR.cand = await api(brCandUrl()); $("#brcand").innerHTML = brCandHtml(BR.cand);
@@ -220,6 +315,11 @@ document.addEventListener("click", async (e) => {
         break;
       }
       case "bmake": {
+        const rooms = (BR.bcand?.cameras || []).filter((x) => BR.bsel.has(x.camera_id)).flatMap((x) => x.empty_epochs || []);
+        if (rooms.length) {
+          const ok = await emptySheet(rooms, "в пакет границ для Claude Code", Object.fromEntries(rooms.map((id) => [id, "комната или детская, эпоха №" + id])));
+          if (!ok) return;
+        }
         b.disabled = true;
         const p = await api("/api/exchange/create", { kind: "boundaries", camera_ids: [...BR.bsel] });
         toast("📤 Пакет границ готов");

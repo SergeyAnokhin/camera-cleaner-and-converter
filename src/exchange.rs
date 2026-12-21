@@ -6,14 +6,16 @@
 //! * an answer is only DATA: it is validated against what was sent (epoch ids, known roles, zone geometry),
 //!   and it never changes an epoch. "Import" turns the accepted rows into drafts (`epoch_drafts`, source `claude`),
 //!   which the user still has to accept on the "Подтвердить" screen;
-//! * Claude is a cloud model, so the cloud rules apply to what goes into a package: never the nursery, never what
-//!   the epoch or the settings forbid; an epoch without a role goes only when the user says so explicitly. The check
-//!   for frames of a boundary package is `frame_allowed` (one hook: the "no people in the frame" rule replaces it later);
+//! * Claude is a cloud model, so the cloud rules apply to what goes into a package (`ai::cloud_policy`): never what the
+//!   epoch or the settings forbid; an epoch without a role goes only when the user says so explicitly; rooms and the
+//!   nursery go only as frames the local check found person-free AND the user confirmed on the sheet (`emptygate`).
+//!   Every frame of every package is asked through `frame_gate` (the epochs package and the boundary one alike);
 //! * no camera names or paths of the archive are written into a package;
 //! * a package of epochs for zones also carries the zone scouting evidence (`zonescout`): background, heat of noise,
 //!   heat of walking, overlay, the numbers, and the share of alarms before (`alarm`).
 
 use crate::config::Config;
+use crate::emptygate::{self, Gate};
 use crate::{ai, alarm, db, epochs, profiles, zones_api, zonescout};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -58,27 +60,21 @@ pub fn day_iso(day: i64) -> String {
 
 // ---------------------------------------------------------------- what can be sent
 
-/// May a frame of this epoch go to Claude Code (a cloud model) in a boundary package?
-/// Until the "no people in the frame" check exists (stage E of the collaboration plan), rooms, the nursery and
-/// epochs without a role never go, whatever the consent flag says; for the rest the usual cloud rules apply
-/// (`ai::cloud_refusal`: the epoch's ban, the settings, rooms and the street only with consent).
-pub fn frame_allowed(conn: &Connection, cfg: &Config, epoch_id: i64) -> Result<(), String> {
-    let (role, ..) = ai::epoch_cloud_row(conn, epoch_id).map_err(|e| e.to_string())?.ok_or("эпоха не найдена")?;
-    if role.is_empty() {
-        return Err("у эпохи нет роли: её кадры не отправляются".into());
-    }
-    if let Some(why) = role_refusal(&role) {
-        return Err(why.into());
-    }
-    match ai::epoch_refusal(conn, cfg, epoch_id) {
-        Some(why) => Err(why),
-        None => Ok(()),
-    }
+/// What of this epoch may go to Claude Code (a cloud model) in a package, asked at the moment of sending:
+/// `Free` = the usual cloud rules are all that apply (the epoch's ban, the settings, the street only with consent, an
+/// epoch without a role never); `Cleared` = a room or the nursery: exactly these frames, person-free and confirmed;
+/// `Refused` = nothing.
+pub fn frame_gate(conn: &Connection, cfg: &Config, epoch_id: i64) -> Gate {
+    emptygate::gate_for_epoch(conn, cfg, epoch_id)
 }
 
-/// The roles whose frames never go into a package until the "no people in the frame" check exists.
-fn role_refusal(role: &str) -> Option<&'static str> {
-    matches!(role, "nursery" | "room").then_some("детская и комнаты: кадры уйдут только после проверки «людей нет»")
+/// Does anything of this epoch go into a package at all?
+#[allow(dead_code)] // the one-line question tests ask; the senders ask `frame_gate`
+pub fn frame_allowed(conn: &Connection, cfg: &Config, epoch_id: i64) -> Result<(), String> {
+    match frame_gate(conn, cfg, epoch_id) {
+        Gate::Refused(why) => Err(why),
+        Gate::Free | Gate::Cleared(_) => Ok(()),
+    }
 }
 
 /// Epochs that still need a role or zones, and whether they may go into a package; with `all` the epochs that already have zones are listed too (`needs: "recheck"`).
@@ -107,15 +103,29 @@ pub fn candidates_all(conn: &Connection, cfg: &Config, all: bool) -> rusqlite::R
         } else {
             continue;
         };
-        let refusal = if role.is_empty() { None } else { role_refusal(&role).or_else(|| ai::cloud_refusal(&role, no_cloud, cloud_ok, &cfg.ai.never_cloud_roles)) };
-        let excluded = refusal.map(str::to_string).or(if frames == 0 { Some("нет кадров: запустите этап «Эпохи»".to_string()) } else { None });
+        // an epoch without a role is listed (it goes only on an explicit request); the rest by the one cloud rule
+        let (refusal, empty): (Option<String>, Value) = if role.is_empty() {
+            (None, Value::Null)
+        } else {
+            match ai::cloud_policy(&role, no_cloud, cloud_ok, &cfg.ai.never_cloud_roles) {
+                ai::Policy::Deny(why) => (Some(why.to_string()), Value::Null),
+                ai::Policy::Allow => (None, Value::Null),
+                ai::Policy::EmptyOnly => {
+                    // not checked yet is fine (the sheet comes first); too few empty frames or no model is a status, not an error
+                    let st = emptygate::status_json(conn, cfg, id);
+                    let why = matches!(st["status"].as_str(), Some("not_enough" | "no_model")).then(|| st["text"].as_str().unwrap_or("").to_string());
+                    (why, st)
+                }
+            }
+        };
+        let excluded = refusal.or(if frames == 0 { Some("нет кадров: запустите этап «Эпохи»".to_string()) } else { None });
         let (evidence, alarm_now) = match zonescout::load_epoch(conn, id) {
             Ok(e) => (zonescout::evidence_info(conn, &e), alarm::summary(conn, id, None)),
             Err(_) => (None, Value::Null),
         };
         out.push(json!({
             "id": id, "start": start, "from": day_iso(start), "name": name, "role": role, "needs": needs, "bytes": bytes, "no_role": role.is_empty(), "excluded": excluded,
-            "zones": zones_n, "evidence": evidence, "alarm": alarm_now,
+            "zones": zones_n, "evidence": evidence, "alarm": alarm_now, "empty": empty,
         }));
     }
     Ok(out)
@@ -147,6 +157,7 @@ fn task_epochs(prompt_dir: &str) -> String {
 
 Папка пакета: `{prompt_dir}`. Здесь `input.json` (список эпох) и `frames/` (по {FRAMES_PER_EPOCH} кадра на эпоху: начало, середина, конец; и, если была «разведка зон», четыре картинки улик).
 Эпоха — период, когда камера стояла в одном месте с одним ракурсом.
+Кадры комнат и детской попадают в пакет только если локальная проверка не нашла на них людей и человек подтвердил их на листке (`frames_verified_empty: true`). Людей там нет по построению: по ним видно место, но не то, где ходят.
 
 ## Что сделать
 Для **каждой** эпохи из `input.json` посмотри её кадры и определи:
@@ -218,7 +229,10 @@ fn task_report(prompt_dir: &str) -> String {
 /// The `input.json` row of one epoch: the frames, and the zone scouting evidence when it is there and still about this
 /// epoch (its four pictures are copied into `frames/`). No camera name and no path of the archive goes into it.
 pub(crate) fn epoch_item(conn: &Connection, cfg: &Config, dir: &Path, eid: i64, cand: &Value, frames: Vec<Value>) -> Result<Value, String> {
-    let info = zonescout::load_epoch(conn, eid).ok().and_then(|e| zonescout::evidence_info(conn, &e)).filter(|i| i["stale"] != true);
+    // the evidence pictures are built from every day frame of the epoch, nobody has checked them for people: a room or the
+    // nursery sends the confirmed empty frames and nothing else
+    let verified = cand["empty"].is_object();
+    let info = zonescout::load_epoch(conn, eid).ok().and_then(|e| zonescout::evidence_info(conn, &e)).filter(|i| i["stale"] != true && !verified);
     let pics = info.as_ref().and_then(|_| zonescout::evidence_files(cfg, eid));
     let evidence = match (info, pics) {
         (Some(info), Some(pics)) => {
@@ -233,6 +247,9 @@ pub(crate) fn epoch_item(conn: &Connection, cfg: &Config, dir: &Path, eid: i64, 
         _ => Value::Null,
     };
     let mut item = json!({ "id": eid, "from": cand["from"], "current_role": cand["role"], "needs": cand["needs"], "frames": frames, "evidence": evidence });
+    if verified {
+        item["frames_verified_empty"] = json!(true);
+    }
     if !item["evidence"].is_null() {
         let a = alarm::full(conn, eid);
         item["alarm"] = json!({ "now": a["now"], "without_zones": a["without_zones"], "with_scout_walk": a["with_scout_walk"], "target": a["target"] });
@@ -248,11 +265,19 @@ pub fn create_epochs(conn: &Connection, cfg: &Config, ids: &[i64], include_rolel
     if ids.len() > 40 {
         return Err("слишком много эпох за раз (не больше 40)".into());
     }
-    let cands = candidates_all(conn, cfg, true).map_err(|e| e.to_string())?;
-    let db_path = PathBuf::from(&cfg.storage.db);
     let id = new_id("epochs");
     let dir = dir_of(cfg, &id)?;
     std::fs::create_dir_all(dir.join("frames")).map_err(|e| format!("не создать папку пакета: {e}"))?;
+    let made = fill_epochs(conn, cfg, ids, include_roleless, &id, &dir);
+    if made.is_err() {
+        let _ = std::fs::remove_dir_all(&dir); // a refused package leaves no pictures behind
+    }
+    made
+}
+
+fn fill_epochs(conn: &Connection, cfg: &Config, ids: &[i64], include_roleless: bool, id: &str, dir: &Path) -> Result<Value, String> {
+    let cands = candidates_all(conn, cfg, true).map_err(|e| e.to_string())?;
+    let db_path = PathBuf::from(&cfg.storage.db);
     let mut items = Vec::new();
     let mut seen = HashSet::new();
     for eid in ids {
@@ -266,27 +291,42 @@ pub fn create_epochs(conn: &Connection, cfg: &Config, ids: &[i64], include_rolel
         if c["no_role"] == true && !include_roleless {
             return Err(format!("эпоха {} без роли: она может быть детской. Подтвердите отправку явно", c["from"].as_str().unwrap_or("?")));
         }
-        let (days, cam) = zones_api::frame_days(conn, *eid)?;
-        if days.is_empty() {
-            return Err("у эпохи нет кадров".into());
-        }
-        let k = FRAMES_PER_EPOCH.min(days.len());
-        let picks: Vec<i64> = (0..k).map(|j| days[if k == 1 { 0 } else { j * (days.len() - 1) / (k - 1) }]).collect();
+        // asked again right here, from the rows as they are now: the candidate list above may be minutes old
+        let gate = if c["no_role"] == true { Gate::Free } else { frame_gate(conn, cfg, *eid) };
         let mut files = Vec::new();
-        for (j, day) in picks.iter().enumerate() {
-            let src = epochs::make_big_frame(cfg, &db_path, cam, *day)?;
-            let name = format!("frames/e{eid}_{}.jpg", j + 1);
-            std::fs::copy(&src, dir.join(&name)).map_err(|e| format!("не скопировать кадр: {e}"))?;
-            files.push(json!({ "file": name, "date": day_iso(*day) }));
+        match gate {
+            Gate::Refused(why) => return Err(format!("эпоха {} в пакет не пойдёт: {why}", c["from"].as_str().unwrap_or("?"))),
+            Gate::Cleared(frames) => {
+                // a room or the nursery: the frames the user confirmed, the very bytes that were checked
+                for (j, f) in frames.iter().enumerate() {
+                    let name = format!("frames/e{eid}_{}.jpg", j + 1);
+                    emptygate::copy_cleared(f, &dir.join(&name))?;
+                    files.push(json!({ "file": name, "date": day_iso(f.day) }));
+                }
+            }
+            Gate::Free => {
+                let (days, cam) = zones_api::frame_days(conn, *eid)?;
+                if days.is_empty() {
+                    return Err("у эпохи нет кадров".into());
+                }
+                let k = FRAMES_PER_EPOCH.min(days.len());
+                let picks: Vec<i64> = (0..k).map(|j| days[if k == 1 { 0 } else { j * (days.len() - 1) / (k - 1) }]).collect();
+                for (j, day) in picks.iter().enumerate() {
+                    let src = epochs::make_big_frame(cfg, &db_path, cam, *day)?;
+                    let name = format!("frames/e{eid}_{}.jpg", j + 1);
+                    std::fs::copy(&src, dir.join(&name)).map_err(|e| format!("не скопировать кадр: {e}"))?;
+                    files.push(json!({ "file": name, "date": day_iso(*day) }));
+                }
+            }
         }
-        let item = epoch_item(conn, cfg, &dir, *eid, c, files)?;
+        let item = epoch_item(conn, cfg, dir, *eid, c, files)?;
         items.push(item);
     }
     let input = json!({ "version": VERSION, "kind": "epochs", "roles": roles_json(), "epochs": items });
-    write(&dir, "input.json", &serde_json::to_string_pretty(&input).map_err(|e| e.to_string())?)?;
-    write(&dir, "task.md", &task_epochs(&dir.display().to_string()))?;
-    write(&dir, "meta.json", &json!({ "id": id, "kind": "epochs", "created": db::now(), "epochs": items.len() }).to_string())?;
-    let mut info = package_info(cfg, &id);
+    write(dir, "input.json", &serde_json::to_string_pretty(&input).map_err(|e| e.to_string())?)?;
+    write(dir, "task.md", &task_epochs(&dir.display().to_string()))?;
+    write(dir, "meta.json", &json!({ "id": id, "kind": "epochs", "created": db::now(), "epochs": items.len() }).to_string())?;
+    let mut info = package_info(cfg, id);
     info["without_evidence"] = json!(items.iter().filter(|i| i["evidence"].is_null()).count());
     Ok(info)
 }
@@ -552,12 +592,14 @@ mod tests {
     }
 
     #[test]
-    fn the_nursery_never_goes_and_a_roleless_epoch_is_flagged() {
-        let cfg = Config::default();
+    fn the_nursery_goes_only_after_the_check_and_a_roleless_epoch_is_flagged() {
+        let mut cfg = Config::default();
+        cfg.detect.model = "no-such-model.onnx".into();
         let conn = mem();
         let c = candidates_all(&conn, &cfg, false).unwrap();
         let by = |id: i64| c.iter().find(|x| x["id"] == id).cloned();
-        assert!(by(2).is_none() || by(2).unwrap()["excluded"].is_string(), "a nursery epoch is never offered as sendable");
+        assert!(by(2).unwrap()["excluded"].as_str().unwrap().contains("модель"), "no model for the check: a nursery epoch is not sendable");
+        assert_eq!(by(2).unwrap()["empty"]["policy"], "empty_only");
         assert_eq!(by(1).unwrap()["no_role"], true);
         assert!(by(1).unwrap()["excluded"].is_null(), "a roleless epoch is allowed, but only on an explicit request");
         assert_eq!(by(3).unwrap()["needs"], "zones", "a big garden epoch without zones needs them");
@@ -568,6 +610,77 @@ mod tests {
         let e = create_epochs(&conn, &cfg2, &[1], false).unwrap_err();
         assert!(e.contains("без роли"), "{e}");
         let _ = std::fs::remove_dir_all(root(&cfg2));
+    }
+
+    /// A config with a (fake) model file, so that the check has a fingerprint, and a cache in a temporary folder.
+    fn room_cfg(tag: &str) -> Config {
+        let mut cfg = Config::default();
+        let dir = std::env::temp_dir().join(format!("camclean-room-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m.onnx"), b"not a real model, only a file with a fingerprint").unwrap();
+        cfg.detect.model = dir.join("m.onnx").display().to_string();
+        cfg.storage.cache = dir.join("cache").display().to_string();
+        cfg
+    }
+
+    /// What `emptygate::select` leaves behind for `days` of a room epoch: full-size frames, their passed verdicts, and (if `confirm`) the sheet.
+    fn checked_room(conn: &Connection, cfg: &Config, epoch: i64, days: &[i64], confirm: bool) {
+        conn.execute_batch(db::SCHEMA_V16).unwrap();
+        let fp = emptygate::current_fp(cfg).unwrap();
+        for d in days {
+            let path = epochs::big_frame_path(cfg, 1, *d);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let bytes = format!("room frame of day {d}").into_bytes();
+            std::fs::write(&path, &bytes).unwrap();
+            conn.execute("INSERT OR REPLACE INTO empty_frames(camera_id,day,kind,fp,hash,empty,reason,at) VALUES(1,?1,'big',?2,?3,1,'',0)", params![d, fp, db::fnv_hex(&[&bytes])]).unwrap();
+            conn.execute("INSERT OR IGNORE INTO epoch_days VALUES(1,?1,1,100,20)", [d]).unwrap();
+        }
+        conn.execute("INSERT OR REPLACE INTO empty_runs(epoch_id,fp,checked,passed,at) VALUES(?1,?2,9,?3,0)", params![epoch, fp, days.len() as i64]).unwrap();
+        if confirm {
+            emptygate::approve(conn, cfg, epoch, days).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_room_goes_into_a_package_only_as_the_confirmed_empty_frames() {
+        let cfg = room_cfg("pkg");
+        let conn = mem();
+        conn.execute("UPDATE epochs SET role='room' WHERE id=1", []).unwrap();
+        // not checked, not confirmed: refused, and the refused package leaves nothing behind
+        let e = create_epochs(&conn, &cfg, &[1], false).unwrap_err();
+        assert!(e.contains("в пакет не пойдёт") || e.contains("без роли"), "{e}");
+        assert!(std::fs::read_dir(root(&cfg)).map(|d| d.count()).unwrap_or(0) == 0, "no half-made package");
+        // epoch 2 (the nursery of the fixture) covers days 200..299: it is made a room, checked, but not confirmed yet
+        conn.execute_batch(db::SCHEMA_V16).unwrap();
+        conn.execute("UPDATE epochs SET role='room' WHERE id=2", []).unwrap();
+        let c = candidates_all(&conn, &cfg, true).unwrap();
+        assert_eq!(c.iter().find(|x| x["id"] == 2).unwrap()["empty"]["status"], "unchecked");
+        checked_room(&conn, &cfg, 2, &[210, 230, 250, 270], false);
+        let e = create_epochs(&conn, &cfg, &[2], false).unwrap_err();
+        assert!(e.contains("не подтверждены"), "checked but not confirmed: {e}");
+        // confirmed: the package holds exactly those frames, byte for byte, with no evidence pictures
+        emptygate::approve(&conn, &cfg, 2, &[210, 230, 250]).unwrap();
+        let info = create_epochs(&conn, &cfg, &[2], false).unwrap();
+        let dir = root(&cfg).join(info["id"].as_str().unwrap());
+        let input: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("input.json")).unwrap()).unwrap();
+        let item = &input["epochs"][0];
+        assert_eq!(item["frames"].as_array().unwrap().len(), 3, "the three the user left on the sheet, not the four that passed");
+        assert_eq!(item["frames_verified_empty"], true);
+        assert!(item["evidence"].is_null(), "pictures built from unchecked frames do not go");
+        for (j, d) in [210, 230, 250].iter().enumerate() {
+            assert_eq!(std::fs::read(dir.join(format!("frames/e2_{}.jpg", j + 1))).unwrap(), format!("room frame of day {d}").into_bytes());
+        }
+        assert_eq!(std::fs::read_dir(dir.join("frames")).unwrap().count(), 3, "nothing else in frames/");
+        // somebody swaps a frame after the sheet was confirmed: the next package is refused
+        std::fs::write(epochs::big_frame_path(&cfg, 1, 230), b"another picture").unwrap();
+        assert!(create_epochs(&conn, &cfg, &[2], false).is_err());
+        // and so is any epoch whose own ban or settings say no, confirmation or not
+        std::fs::write(epochs::big_frame_path(&cfg, 1, 230), b"room frame of day 230").unwrap();
+        assert!(create_epochs(&conn, &cfg, &[2], false).is_ok());
+        conn.execute("UPDATE epochs SET no_cloud=1 WHERE id=2", []).unwrap();
+        assert!(create_epochs(&conn, &cfg, &[2], false).is_err());
+        let _ = std::fs::remove_dir_all(Path::new(&cfg.detect.model).parent().unwrap());
     }
 
     #[test]
@@ -593,7 +706,8 @@ mod tests {
 
     #[test]
     fn any_role_without_zones_is_listed_and_the_sending_rules_stay() {
-        let cfg = Config::default();
+        let mut cfg = Config::default();
+        cfg.detect.model = "no-such-model.onnx".into();
         let conn = mem();
         conn.execute_batch(
             "INSERT INTO epochs(id,camera_id,start_day,role,zones) VALUES(4,1,400,'street','[]'),(5,1,500,'blocked','[]'),(6,1,600,'room','[]'),
@@ -604,7 +718,7 @@ mod tests {
         let by = |c: &[Value], id: i64| c.iter().find(|x| x["id"] == id).cloned();
         assert_eq!(by(&c, 4).unwrap()["needs"], "zones", "a street epoch is listed whatever its size (it has no rollup at all)");
         assert!(by(&c, 5).is_none(), "a shelf or a test camera has nothing to draw zones on");
-        assert!(by(&c, 6).unwrap()["excluded"].as_str().unwrap().contains("людей нет"), "a room is listed but never sent");
+        assert!(by(&c, 6).unwrap()["excluded"].as_str().unwrap().contains("модель"), "a room is listed, and without the check's model it is never sent");
         assert!(by(&c, 7).is_none(), "an epoch with zones is not offered by default");
         let all = candidates_all(&conn, &cfg, true).unwrap();
         assert_eq!(by(&all, 7).unwrap()["needs"], "recheck");

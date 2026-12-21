@@ -7,10 +7,13 @@
 //! Rules (same as for the other packages, see `exchange.rs`):
 //! * the answer is only DATA, validated against what was sent; it changes no epoch. "Import" writes drafts
 //!   (`boundary_drafts`); "accept" runs the existing merge / move actions for one boundary, with the user's click;
-//! * every frame that goes out passes `exchange::frame_allowed` (both epochs of a boundary need it);
+//! * every frame that goes out is asked through `exchange::frame_gate`: a garden or a coop as usual, a room or the nursery
+//!   only as the frames that were checked for people and confirmed on the sheet (`emptygate`), byte for byte, and the
+//!   film strip and the ghost of such an epoch are built from those frames only (both epochs of a boundary need it);
 //! * no camera names or paths of the archive are written into a package: cameras are `cam1`, `cam2`, ...
 
 use crate::config::Config;
+use crate::emptygate::{self, Cleared, Gate};
 use crate::exchange::{self, clean, day_iso, dir_of, new_id, package_info, read_json, write};
 use crate::pic::{self, Canvas};
 use crate::{db, epochs, grid, profiles, scene, shift, timeparse};
@@ -70,13 +73,26 @@ struct EpochInfo {
     active_days: i64,
     clips: i64,
     bytes: i64,
-    allowed: Result<(), String>,
+    gate: Gate,
+    /// A room or the nursery (the sheet of confirmed frames decides what goes).
+    empty_only: bool,
+}
+
+impl EpochInfo {
+    fn refusal(&self) -> Option<&str> {
+        match &self.gate {
+            Gate::Refused(why) => Some(why),
+            _ => None,
+        }
+    }
 }
 
 struct FrameInfo {
     day: i64,
     bright: f32,
     sat: f32,
+    /// A frame of a room or the nursery: the confirmed one, whose bytes are checked again when it is copied.
+    cleared: Option<Cleared>,
 }
 
 impl FrameInfo {
@@ -132,7 +148,7 @@ fn gather(conn: &Connection, cfg: &Config, camera_id: i64, label: &str) -> Resul
         let start = if i == 0 { first.min(row.start_day) } else { row.start_day };
         let end = rows.get(i + 1).map(|n| n.start_day - 1).unwrap_or(last);
         let (active_days, clips, bytes) = epoch_stats(conn, camera_id, start, end).map_err(e)?;
-        epochs.push(EpochInfo { id: row.id, start, end, role: row.role.clone(), active_days, clips, bytes, allowed: exchange::frame_allowed(conn, cfg, row.id) });
+        epochs.push(EpochInfo { id: row.id, start, end, role: row.role.clone(), active_days, clips, bytes, gate: exchange::frame_gate(conn, cfg, row.id), empty_only: matches!(crate::ai::epoch_policy(conn, cfg, row.id), crate::ai::Policy::EmptyOnly) });
     }
     let infos = profiles::load_days(conn, camera_id).map_err(e)?;
     let light: HashMap<i64, (f32, f32)> = infos.iter().map(|d| (d.day, (d.bright, d.sat))).collect();
@@ -142,11 +158,16 @@ fn gather(conn: &Connection, cfg: &Config, camera_id: i64, label: &str) -> Resul
     let gaps = scene::gaps(&dayvecs);
     let level = profiles::sens_get(conn, camera_id);
     let threshold = scene::thresholds(&gaps, level).0;
-    let frame = |day: i64| FrameInfo { day, bright: light.get(&day).map(|l| l.0).unwrap_or(0.0), sat: light.get(&day).map(|l| l.1).unwrap_or(0.0) };
+    let frame = |day: i64| FrameInfo { day, bright: light.get(&day).map(|l| l.0).unwrap_or(0.0), sat: light.get(&day).map(|l| l.1).unwrap_or(0.0), cleared: None };
     // the frame to show: the closest one to the boundary among the 3 days on that side that is not infrared or black
-    // and whose epoch may go out; if none, the closest allowed one
-    let pick = |window: &[(i64, usize)], newest_first: bool| -> Option<FrameInfo> {
-        let mut c: Vec<&(i64, usize)> = window.iter().filter(|(_, ei)| epochs[*ei].allowed.is_ok()).collect();
+    // and whose epoch may go out; if none, the closest allowed one. A room or the nursery has no such window: its
+    // confirmed frames are the only ones, so the one nearest to the boundary on its own side is taken.
+    let pick = |window: &[(i64, usize)], newest_first: bool, side: usize| -> Option<FrameInfo> {
+        if let Gate::Cleared(list) = &epochs[side].gate {
+            let best = if newest_first { list.iter().max_by_key(|c| c.day) } else { list.iter().min_by_key(|c| c.day) };
+            return best.map(|c| FrameInfo { cleared: Some(c.clone()), ..frame(c.day) });
+        }
+        let mut c: Vec<&(i64, usize)> = window.iter().filter(|(_, ei)| matches!(epochs[*ei].gate, Gate::Free)).collect();
         if newest_first {
             c.reverse();
         }
@@ -157,11 +178,11 @@ fn gather(conn: &Connection, cfg: &Config, camera_id: i64, label: &str) -> Resul
     let mut skipped = Vec::new();
     for (i, ep) in epochs.iter().enumerate().skip(1) {
         let why = |m: String| (ep.start, m);
-        if let Err(w) = &epochs[i - 1].allowed {
+        if let Some(w) = epochs[i - 1].refusal() {
             skipped.push(why(format!("эпоха до границы: {w}")));
             continue;
         }
-        if let Err(w) = &ep.allowed {
+        if let Some(w) = ep.refusal() {
             skipped.push(why(format!("эпоха после границы: {w}")));
             continue;
         }
@@ -170,7 +191,7 @@ fn gather(conn: &Connection, cfg: &Config, camera_id: i64, label: &str) -> Resul
             skipped.push(why("нет кадров по одну из сторон границы".into()));
             continue;
         }
-        let (Some(before), Some(after)) = (pick(&days[r.saturating_sub(scene::WINDOW)..r], true), pick(&days[r..(r + scene::WINDOW).min(days.len())], false)) else {
+        let (Some(before), Some(after)) = (pick(&days[r.saturating_sub(scene::WINDOW)..r], true, i - 1), pick(&days[r..(r + scene::WINDOW).min(days.len())], false, i)) else {
             skipped.push(why("нет кадров, которые можно отправить".into()));
             continue;
         };
@@ -222,16 +243,23 @@ fn tile_rgb(ffmpeg: &str, path: &Path) -> Option<Vec<u8>> {
 /// `overview_camN.jpg`: up to 24 frames evenly over time, each captioned `e<epoch id> <date>`; the first frame after every
 /// boundary gets a coloured frame and its number `b<id>`.
 fn overview(cfg: &Config, cam: &Cam) -> Result<Vec<u8>, String> {
-    let ok: Vec<(i64, usize)> = cam.days.iter().filter(|(_, ei)| cam.epochs[*ei].allowed.is_ok()).copied().collect();
+    // The tiles: the cache frame of every day of an ordinary epoch; of a room or the nursery only its confirmed frames.
+    let mut ok: Vec<(i64, usize, Option<&Cleared>)> = cam.days.iter().filter(|(_, ei)| matches!(cam.epochs[*ei].gate, Gate::Free)).map(|(d, ei)| (*d, *ei, None)).collect();
+    for (ei, e) in cam.epochs.iter().enumerate() {
+        if let Gate::Cleared(list) = &e.gate {
+            ok.extend(list.iter().map(|c| (c.day, ei, Some(c))));
+        }
+    }
+    ok.sort_by_key(|t| (t.0, t.1));
     if ok.is_empty() {
         return Err("нет кадров для ленты".into());
     }
     let n = OVERVIEW_TILES.min(ok.len());
-    let picks: Vec<(i64, usize)> = (0..n).map(|k| ok[if n == 1 { 0 } else { k * (ok.len() - 1) / (n - 1) }]).collect();
+    let picks: Vec<(i64, usize, Option<&Cleared>)> = (0..n).map(|k| ok[if n == 1 { 0 } else { k * (ok.len() - 1) / (n - 1) }]).collect();
     // boundary -> the tile that shows its "after" side
     let mut tile_of: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (k, b) in cam.boundaries.iter().enumerate() {
-        let t = picks.iter().position(|(d, _)| *d >= b.day).unwrap_or(n - 1);
+        let t = picks.iter().position(|(d, ..)| *d >= b.day).unwrap_or(n - 1);
         tile_of[t].push(k);
     }
     let rows = n.div_ceil(COLS);
@@ -239,9 +267,15 @@ fn overview(cfg: &Config, cam: &Cam) -> Result<Vec<u8>, String> {
     let top = 34;
     let mut c = Canvas::new(COLS * cw + GAP, top + rows * ch + GAP, [24, 26, 30]);
     c.text(GAP as i64, 10, &format!("{} - {} - {}", cam.label, day_iso(cam.first), day_iso(cam.last)), 2, [235, 235, 235], None);
-    for (k, (day, ei)) in picks.iter().enumerate() {
+    for (k, (day, ei, cleared)) in picks.iter().enumerate() {
         let (x, y) = ((GAP + (k % COLS) * cw) as i64, (top + (k / COLS) * ch) as i64);
-        if let Some(rgb) = tile_rgb(&cfg.tools.ffmpeg, &epochs::frame_path(cfg, cam.camera_id, *day)) {
+        // a confirmed frame is used only while its bytes are the ones that passed
+        let path = match cleared {
+            Some(c) if emptygate::read_cleared(c).is_ok() => Some(c.path.clone()),
+            Some(_) => None,
+            None => Some(epochs::frame_path(cfg, cam.camera_id, *day)),
+        };
+        if let Some(rgb) = path.and_then(|p| tile_rgb(&cfg.tools.ffmpeg, &p)) {
             c.blit(&rgb, TILE_W, TILE_H, x, y);
         } else {
             c.fill_rect(x, y, TILE_W, TILE_H, [50, 50, 55]);
@@ -302,13 +336,22 @@ fn graph(cfg: &Config, cam: &Cam) -> Result<Vec<u8>, String> {
     c.jpeg(&cfg.tools.ffmpeg)
 }
 
-fn decode_cache(cfg: &Config, camera_id: i64, day: i64) -> Option<(Vec<u8>, usize)> {
-    grid::decode_jpeg(&cfg.tools.ffmpeg, &epochs::frame_path(cfg, camera_id, day), 480).ok()
+/// The pixels of a frame of the package: the cache frame of a day, or a confirmed frame of a room (its bytes checked first).
+fn decode_frame(cfg: &Config, camera_id: i64, f: &FrameInfo) -> Option<(Vec<u8>, usize)> {
+    let path = match &f.cleared {
+        Some(c) => {
+            emptygate::read_cleared(c).ok()?;
+            c.path.clone()
+        }
+        None => epochs::frame_path(cfg, camera_id, f.day),
+    };
+    grid::decode_jpeg(&cfg.tools.ffmpeg, &path, 480).ok()
 }
 
-/// The two frames over each other (red = before, cyan = after); `None` when their sizes differ.
-fn ghost(cfg: &Config, cam: i64, a: i64, b: i64) -> Option<Vec<u8>> {
-    let ((pa, ha), (pb, hb)) = (decode_cache(cfg, cam, a)?, decode_cache(cfg, cam, b)?);
+/// The two frames over each other (red = before, cyan = after); `None` when their sizes differ. Built from the frames
+/// of the package only, so a room's overlay is made of confirmed empty frames.
+fn ghost(cfg: &Config, cam: i64, a: &FrameInfo, b: &FrameInfo) -> Option<Vec<u8>> {
+    let ((pa, ha), (pb, hb)) = (decode_frame(cfg, cam, a)?, decode_frame(cfg, cam, b)?);
     if ha != hb {
         return None;
     }
@@ -339,8 +382,11 @@ fn frame_json(f: &FrameInfo, file: &str) -> Value {
     json!({ "file": file, "date": day_iso(f.day), "brightness": f.bright.round(), "mode": mode_of(f) })
 }
 
-fn copy_frame(cfg: &Config, dir: &Path, camera_id: i64, day: i64, name: &str) -> Result<(), String> {
-    std::fs::copy(epochs::frame_path(cfg, camera_id, day), dir.join(name)).map(|_| ()).map_err(|e| format!("не скопировать кадр {name}: {e}"))
+fn copy_frame(cfg: &Config, dir: &Path, camera_id: i64, f: &FrameInfo, name: &str) -> Result<(), String> {
+    match &f.cleared {
+        Some(c) => emptygate::copy_cleared(c, &dir.join(name)),
+        None => std::fs::copy(epochs::frame_path(cfg, camera_id, f.day), dir.join(name)).map(|_| ()).map_err(|e| format!("не скопировать кадр {name}: {e}")),
+    }
 }
 
 /// What a package is made of.
@@ -394,10 +440,10 @@ pub fn create(conn: &Connection, cfg: &Config, cameras: &[(i64, String)], plan: 
         let mut bj = Vec::new();
         for b in &c.boundaries {
             let (fb, fa) = (format!("frames/b{}_before.jpg", b.id), format!("frames/b{}_after.jpg", b.id));
-            copy_frame(cfg, &dir, c.camera_id, b.before.day, &fb)?;
-            copy_frame(cfg, &dir, c.camera_id, b.after.day, &fa)?;
+            copy_frame(cfg, &dir, c.camera_id, &b.before, &fb)?;
+            copy_frame(cfg, &dir, c.camera_id, &b.after, &fa)?;
             let gh = format!("frames/b{}_ghost.jpg", b.id);
-            let ghost_file = match ghost(cfg, c.camera_id, b.before.day, b.after.day) {
+            let ghost_file = match ghost(cfg, c.camera_id, &b.before, &b.after) {
                 Some(j) => {
                     write_bytes(&dir, &gh, &j)?;
                     Value::String(gh)
@@ -408,12 +454,18 @@ pub fn create(conn: &Connection, cfg: &Config, cameras: &[(i64, String)], plan: 
             let mut extra = Vec::new();
             for (cam_id, day) in plan.extra.iter().filter(|(cid, d)| *cid == c.camera_id && nearest_boundary(&c.boundaries, *d) == Some(b.id)) {
                 let ei = c.epochs.iter().rposition(|e| e.start <= *day).unwrap_or(0);
-                if c.epochs[ei].allowed.is_err() || !epochs::frame_path(cfg, *cam_id, *day).exists() {
+                // an ordinary epoch: its cache frame; a room or the nursery: only a day that has a confirmed frame
+                let frame = match &c.epochs[ei].gate {
+                    Gate::Free if epochs::frame_path(cfg, *cam_id, *day).exists() => Some(FrameInfo { day: *day, bright: 0.0, sat: 0.0, cleared: None }),
+                    Gate::Cleared(list) => list.iter().find(|x| x.day == *day).map(|x| FrameInfo { day: *day, bright: 0.0, sat: 0.0, cleared: Some(x.clone()) }),
+                    _ => None,
+                };
+                let Some(frame) = frame else {
                     notes.push(format!("{}: кадра за {} нет или его нельзя отправить", c.label, day_iso(*day)));
                     continue;
-                }
+                };
                 let name = format!("frames/b{}_x{}.jpg", b.id, day_iso(*day));
-                copy_frame(cfg, &dir, *cam_id, *day, &name)?;
+                copy_frame(cfg, &dir, *cam_id, &frame, &name)?;
                 extra.push(json!({ "file": name, "date": day_iso(*day), "epoch": c.epochs[ei].id }));
             }
             let sh = b.shift.as_ref().map(|s| shift::json_of(s, false));
@@ -825,7 +877,8 @@ pub fn candidates(conn: &Connection, cfg: &Config) -> Result<Vec<Value>, String>
                 let mut why: Vec<String> = c.skipped.iter().map(|(_, w)| w.clone()).collect();
                 why.sort();
                 why.dedup();
-                out.push(json!({ "camera_id": id, "name": name, "epochs": eps.len(), "boundaries": c.boundaries.len(), "skipped": c.skipped.len(), "why": why.into_iter().take(3).collect::<Vec<_>>() }));
+                let rooms: Vec<i64> = c.epochs.iter().filter(|e| e.empty_only).map(|e| e.id).collect();
+                out.push(json!({ "camera_id": id, "name": name, "epochs": eps.len(), "boundaries": c.boundaries.len(), "skipped": c.skipped.len(), "why": why.into_iter().take(3).collect::<Vec<_>>(), "empty_epochs": rooms }));
             }
             Err(m) => out.push(json!({ "camera_id": id, "name": name, "epochs": eps.len(), "boundaries": 0, "skipped": eps.len() - 1, "why": [m] })),
         }
@@ -1093,7 +1146,7 @@ mod tests {
     }
 
     #[test]
-    fn rooms_nursery_and_roleless_epochs_are_not_allowed_into_a_package() {
+    fn rooms_nursery_and_roleless_epochs_are_not_allowed_into_a_package_without_a_confirmed_check() {
         let conn = mem();
         let cfg = pkg_cfg("roles");
         conn.execute_batch("INSERT INTO epochs(id,camera_id,start_day,role) VALUES(10,1,19300,'room'),(11,1,19400,'nursery'),(12,1,19500,''),(13,1,19600,'coop'),(14,1,19700,'street'),(15,1,19800,'trap');").unwrap();
@@ -1110,6 +1163,24 @@ mod tests {
         // a boundary needs both sides allowed: here the epoch before is a room
         conn.execute("UPDATE epochs SET role='room' WHERE id=2", []).unwrap();
         assert!(exchange::frame_allowed(&conn, &cfg, 2).is_err() && exchange::frame_allowed(&conn, &cfg, 3).is_ok());
+    }
+
+    #[test]
+    fn a_confirmed_frame_is_copied_byte_for_byte_and_only_while_it_is_unchanged() {
+        let cfg = pkg_cfg("cleared");
+        let dir = exchange::root(&cfg).join("p1-boundaries");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.jpg");
+        std::fs::write(&src, b"checked bytes").unwrap();
+        let c = Cleared { camera_id: 1, day: D0, path: src.clone(), hash: crate::db::fnv_hex(&[b"checked bytes"]) };
+        let f = FrameInfo { day: D0, bright: 0.0, sat: 0.0, cleared: Some(c) };
+        copy_frame(&cfg, &dir, 1, &f, "out.jpg").unwrap();
+        assert_eq!(std::fs::read(dir.join("out.jpg")).unwrap(), b"checked bytes");
+        std::fs::write(&src, b"somebody walked in").unwrap();
+        assert!(copy_frame(&cfg, &dir, 1, &f, "out2.jpg").is_err(), "the bytes are not the ones that passed");
+        assert!(!dir.join("out2.jpg").exists());
+        assert!(decode_frame(&cfg, 1, &f).is_none(), "the ghost is not built from a changed frame either");
+        let _ = std::fs::remove_dir_all(exchange::root(&cfg));
     }
 
     #[test]

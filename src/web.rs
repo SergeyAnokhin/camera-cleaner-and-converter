@@ -144,6 +144,7 @@ pub fn router(app: Shared) -> Router {
         .merge(crate::epochs_api::routes())
         .merge(crate::zones_api::routes())
         .merge(crate::exchange_api::routes())
+        .merge(crate::empty_api::routes())
         .merge(crate::events_api::routes())
         .merge(crate::review_api::routes())
         .merge(crate::ailog_api::routes())

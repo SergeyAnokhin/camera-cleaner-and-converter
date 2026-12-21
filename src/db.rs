@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use std::path::Path;
 
 /// Current schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE cameras (
@@ -81,7 +81,7 @@ CREATE TABLE epochs (
   role TEXT NOT NULL DEFAULT '',          -- nursery | garden | coop | trap | room | blocked | test | street | other
   note TEXT NOT NULL DEFAULT '',
   zones TEXT NOT NULL DEFAULT '[]',       -- JSON: [{kind: plausible|noise|clear, points: [[x,y]..]}], relative 0..1
-  no_cloud INTEGER NOT NULL DEFAULT 0,    -- user ban on cloud AI (the nursery role bans it always)
+  no_cloud INTEGER NOT NULL DEFAULT 0,    -- user ban on cloud AI (rooms and the nursery go only as person-free frames the user confirmed)
   confirmed INTEGER NOT NULL DEFAULT 0,   -- the user confirmed this boundary
   origin TEXT NOT NULL DEFAULT 'auto',    -- first | auto | manual
   score REAL,                             -- similarity across the boundary when it was suggested
@@ -559,6 +559,38 @@ CREATE TABLE IF NOT EXISTS zone_evidence (
 ALTER TABLE epoch_drafts ADD COLUMN expected_alarm REAL;   -- the share of alarms the AI expects with its zones
 ";
 
+pub(crate) const SCHEMA_V16: &str = "
+-- The local \"no people in the frame\" check for rooms and the nursery (emptygate.rs). The verdict belongs to the bytes
+-- that were checked (hash) and to the model and thresholds that checked them (fp): change either and it is asked again.
+CREATE TABLE IF NOT EXISTS empty_frames (
+  camera_id INTEGER NOT NULL,
+  day INTEGER NOT NULL,
+  kind TEXT NOT NULL,                     -- 'small' (the 480 px cache frame) or 'big' (full size, the one that may go out)
+  fp TEXT NOT NULL,                       -- model + person threshold + passes + rules version
+  hash TEXT NOT NULL,                     -- fingerprint of the file bytes that were checked
+  empty INTEGER NOT NULL,                 -- 1 = nobody found; 0 = a person, or any doubt
+  reason TEXT NOT NULL DEFAULT '',
+  at INTEGER NOT NULL,
+  PRIMARY KEY (camera_id, day, kind, fp)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS empty_runs (
+  epoch_id INTEGER NOT NULL,
+  fp TEXT NOT NULL,
+  checked INTEGER NOT NULL,               -- days looked at
+  passed INTEGER NOT NULL,                -- full-size frames that passed
+  at INTEGER NOT NULL,
+  PRIMARY KEY (epoch_id, fp)
+) WITHOUT ROWID;
+-- The user's decision on the sheet \"these frames go to the cloud\": which frames (day + hash of the bytes), when.
+CREATE TABLE IF NOT EXISTS empty_approvals (
+  id INTEGER PRIMARY KEY,
+  epoch_id INTEGER NOT NULL,
+  frames TEXT NOT NULL,                   -- JSON [{\"c\": camera id, \"d\": day, \"h\": hash}]
+  at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS empty_approvals_epoch ON empty_approvals(epoch_id, at);
+";
+
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -625,6 +657,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         }
         if v < 15 {
             conn.execute_batch(SCHEMA_V15)?;
+        }
+        if v < 16 {
+            conn.execute_batch(SCHEMA_V16)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
     })();

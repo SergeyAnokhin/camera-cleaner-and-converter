@@ -250,25 +250,48 @@ pub fn resolves(c: &Cell, min_conf: f64) -> bool {
 
 // ---------------------------------------------------------------- what may go to the cloud
 
-/// Why the frames of an epoch may not leave the PC (`None` = they may). Checked at the moment
-/// of sending, on the epoch row read right then. The nursery is refused whatever the settings say.
-pub fn cloud_refusal(role: &str, no_cloud: bool, cloud_ok: bool, never_roles: &[String]) -> Option<&'static str> {
-    if role == "nursery" {
-        return Some("детская: облако запрещено всегда");
-    }
+/// What the project's cloud rule says about the frames of an epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Policy {
+    /// Nothing of this epoch leaves the PC (the reason is shown to the user).
+    Deny(&'static str),
+    /// Frames may go (the cloud mode and the budget still apply).
+    Allow,
+    /// Rooms and the nursery: only frames that the local check (`emptygate`) found person-free, seen by the user on the
+    /// confirmation sheet, on the very bytes that go out. Frames picked by motion (clips, grids) never qualify.
+    EmptyOnly,
+}
+
+pub const EMPTY_ONLY_CLIPS: &str = "комнаты и детская: кадры клипов по движению в облако не уходят (только проверенные пустые кадры эпохи)";
+
+/// THE cloud rule, one place. Checked at the moment of sending, on the epoch row read right then.
+/// Order: the settings' list of roles and the epoch's own ban, an epoch without a role, then the role itself.
+pub fn cloud_policy(role: &str, no_cloud: bool, cloud_ok: bool, never_roles: &[String]) -> Policy {
     if never_roles.iter().any(|r| r == role) {
-        return Some("роль запрещена для облака в настройках");
-    }
-    if role.is_empty() {
-        return Some("у эпохи нет роли");
+        return Policy::Deny("роль запрещена для облака в настройках");
     }
     if no_cloud {
-        return Some("запрещено флажком эпохи «не отправлять в облако»");
+        return Policy::Deny("запрещено флажком эпохи «не отправлять в облако»");
     }
-    if matches!(role, "room" | "street" | "test" | "blocked") && !cloud_ok {
-        return Some("комнаты и улица: только если разрешено на экране эпохи");
+    if role.is_empty() {
+        return Policy::Deny("у эпохи нет роли");
     }
-    None
+    match role {
+        "room" | "nursery" => Policy::EmptyOnly,
+        "street" | "test" | "blocked" if !cloud_ok => Policy::Deny("улица: только если разрешено на экране эпохи"),
+        _ => Policy::Allow,
+    }
+}
+
+/// For everything that is picked by motion (clips, grids, queue items): `None` = may leave. `EmptyOnly` is a refusal
+/// here, because a frame around an event of a room is where a person is by definition. Frame-level callers that can
+/// show the confirmation sheet use [`cloud_policy`] directly.
+pub fn cloud_refusal(role: &str, no_cloud: bool, cloud_ok: bool, never_roles: &[String]) -> Option<&'static str> {
+    match cloud_policy(role, no_cloud, cloud_ok, never_roles) {
+        Policy::Deny(why) => Some(why),
+        Policy::EmptyOnly => Some(EMPTY_ONLY_CLIPS),
+        Policy::Allow => None,
+    }
 }
 
 /// Epoch row as it is now: (role, no_cloud, cloud_ok).
@@ -276,6 +299,16 @@ pub fn epoch_cloud_row(conn: &Connection, epoch_id: i64) -> rusqlite::Result<Opt
     conn.query_row("SELECT role, no_cloud, cloud_ok FROM epochs WHERE id=?1", [epoch_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0, r.get::<_, i64>(2)? != 0))).optional()
 }
 
+/// The rule for an epoch as it is in the database right now (a missing epoch or a database error is a refusal).
+pub fn epoch_policy(conn: &Connection, cfg: &Config, epoch_id: i64) -> Policy {
+    match epoch_cloud_row(conn, epoch_id) {
+        Ok(Some((role, nc, ok))) => cloud_policy(&role, nc, ok, &cfg.ai.never_cloud_roles),
+        Ok(None) => Policy::Deny("эпоха не найдена"),
+        Err(_) => Policy::Deny("ошибка базы данных"),
+    }
+}
+
+/// Refusal for motion-picked pictures (see [`cloud_refusal`]).
 pub fn epoch_refusal(conn: &Connection, cfg: &Config, epoch_id: i64) -> Option<String> {
     match epoch_cloud_row(conn, epoch_id) {
         Ok(Some((role, nc, ok))) => cloud_refusal(&role, nc, ok, &cfg.ai.never_cloud_roles).map(String::from),
@@ -573,15 +606,31 @@ mod tests {
     }
 
     #[test]
-    fn the_nursery_never_goes_to_the_cloud_and_rooms_need_consent() {
+    fn rooms_and_the_nursery_go_only_as_empty_frames_and_the_other_bans_stay() {
+        let none: Vec<String> = vec![];
         let never = vec!["nursery".to_string()];
-        assert!(cloud_refusal("nursery", false, true, &[]).is_some(), "even with consent and an empty settings list");
-        assert!(cloud_refusal("garden", true, false, &never).is_some());
+        // the decision of 21.12.2026: rooms and the nursery are EmptyOnly (no consent flag needed: the sheet is the consent)
+        assert_eq!(cloud_policy("nursery", false, false, &none), Policy::EmptyOnly);
+        assert_eq!(cloud_policy("room", false, false, &none), Policy::EmptyOnly);
+        assert_eq!(cloud_policy("room", false, true, &none), Policy::EmptyOnly);
+        // the bans that stay
+        assert!(matches!(cloud_policy("nursery", false, true, &never), Policy::Deny(_)), "the settings list still wins");
+        assert!(matches!(cloud_policy("nursery", true, true, &none), Policy::Deny(_)), "the epoch's own ban");
+        assert!(matches!(cloud_policy("room", true, true, &none), Policy::Deny(_)));
+        assert!(matches!(cloud_policy("", false, true, &none), Policy::Deny(_)), "no role: no cloud");
+        assert!(matches!(cloud_policy("trap", false, false, &["trap".to_string()]), Policy::Deny(_)));
+        for r in ["street", "test", "blocked"] {
+            assert!(matches!(cloud_policy(r, false, false, &none), Policy::Deny(_)), "{r} needs consent");
+            assert_eq!(cloud_policy(r, false, true, &none), Policy::Allow, "{r} with consent");
+        }
+        assert_eq!(cloud_policy("garden", false, false, &none), Policy::Allow);
+        assert_eq!(cloud_policy("coop", false, false, &never), Policy::Allow);
+        assert!(matches!(cloud_policy("garden", true, false, &never), Policy::Deny(_)));
+        // motion-picked pictures: EmptyOnly is a refusal, whatever the flags say
+        assert_eq!(cloud_refusal("nursery", false, true, &none), Some(EMPTY_ONLY_CLIPS));
+        assert_eq!(cloud_refusal("room", false, true, &none), Some(EMPTY_ONLY_CLIPS));
         assert!(cloud_refusal("garden", false, false, &never).is_none());
-        assert!(cloud_refusal("coop", false, false, &never).is_none());
-        assert!(cloud_refusal("room", false, false, &never).is_some());
         assert!(cloud_refusal("street", false, true, &never).is_none());
-        assert!(cloud_refusal("trap", false, false, &["trap".to_string()]).is_some());
     }
 
     #[test]

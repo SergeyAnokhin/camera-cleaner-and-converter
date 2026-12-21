@@ -782,7 +782,7 @@ function epochCard(e, cam) {
   return `<div class="epoch" style="--rc:${rc}">
     <div class="ehead"><span class="num">${e.idx + 1}</span> <a href="#/epoch/${e.id}"><b>${esc(epName(e))}</b></a> ${roleBadge(e.role)} ${impBadge(e)}
       ${e.inherited && e.zones.length ? '<span class="badge warn" title="Зоны скопированы из предыдущей части эпохи: откройте эпоху, посмотрите на её кадры, сдвиньте точки и нажмите «Зоны подходят»">🟡 зоны унаследованы</span>' : ""}
-      ${e.role === "nursery" || e.no_cloud ? '<span class="badge warn" title="Кадры этой эпохи не уходят в облачный ИИ">🔒 без облака</span>' : ""}
+      ${e.no_cloud ? '<span class="badge warn" title="Кадры этой эпохи не уходят в облачный ИИ">🔒 без облака</span>' : e.cloud_policy === "empty_only" ? '<span class="badge" title="В облако уходят только кадры, на которых локальная проверка не нашла людей, после вашего подтверждения">🫥 облако: только пустые кадры</span>' : ""}
       ${e.zones.length ? `<span class="badge" title="Нарисованные зоны">🗺️ зон: ${e.zones.length}</span>` : ""}
       ${alChip(e.alarm)}
       ${e.draft ? `<span class="badge warn" title="ИИ предложил название, роль и зоны; ничего не применено, пока вы не откроете эпоху, не примете и не сохраните">🤖 не проверено</span>` : ""}</div>
@@ -836,7 +836,8 @@ async function pEpoch(arg) {
         <label class="row"><span>🏷️ Название эпохи</span><input type="text" id="e-name" maxlength="80" value="${esc(e.name)}" placeholder="например: двор у ворот, ракурс B"><small>Только для вас; попадает в профиль <span class="mono">profiles/${esc(cam.name)}.toml</span>. Не используйте имена людей, если репозиторием делитесь.</small></label>
         <label class="row"><span>🎭 Роль</span><select id="e-role"><option value="">— не выбрана —</option>${ROLES.map((r) => `<option value="${r.id}" ${e.role === r.id ? "selected" : ""}>${r.emoji} ${r.label}</option>`).join("")}</select><small id="e-roletext"></small></label>
         <label class="row"><span><input type="checkbox" id="e-nocloud" ${e.no_cloud ? "checked" : ""}> 🔒 Не отправлять кадры этой эпохи в облачный ИИ</span><small id="e-cloudtext"></small></label>
-        <label class="row" id="e-cloudokrow"><span><input type="checkbox" id="e-cloudok" ${e.cloud_ok ? "checked" : ""}> ☁️ Разрешить облачный ИИ для этой комнаты / улицы</span><small>Кадры комнат и улицы по умолчанию остаются на ПК (там бывают люди). Отметьте, только если вы согласны отправлять маленькие кадры спорных клипов в облако.</small></label>
+        <label class="row" id="e-cloudokrow"><span><input type="checkbox" id="e-cloudok" ${e.cloud_ok ? "checked" : ""}> ☁️ Разрешить облачный ИИ для этой улицы</span><small>Кадры улицы по умолчанию остаются на ПК (там бывают люди). Отметьте, только если вы согласны отправлять маленькие кадры спорных клипов в облако.</small></label>
+        <div class="row" id="e-emptyrow" style="display:none"><span>🫥 Облако: только кадры без людей</span><div id="e-empty" class="muted">…</div></div>
         <label class="row"><span>📝 Заметка</span><input type="text" id="e-note" maxlength="500" value="${esc(e.note)}" placeholder="что здесь караулили, что важно помнить"></label>
       </div>
       <div class="card">
@@ -888,12 +889,15 @@ function wireEpochForm() {
   const upd = () => {
     const r = roleOf($("#e-role").value), nc = $("#e-nocloud");
     $("#e-roletext").textContent = r.text || "Роль определяет методику чистки (docs/methods.md).";
-    const nursery = $("#e-role").value === "nursery";
-    if (nursery) nc.checked = true;
-    nc.disabled = nursery;
-    const needsOk = ["room", "street", "test", "blocked"].includes($("#e-role").value);
+    const role = $("#e-role").value;
+    const emptyRole = role === "room" || role === "nursery";
+    const needsOk = ["street", "test", "blocked"].includes(role);
     $("#e-cloudokrow").style.display = needsOk && !nc.checked ? "" : "none";
-    $("#e-cloudtext").textContent = nursery ? "Для роли «детская» облачный ИИ выключен всегда (проверка в коде при отправке)." : nc.checked ? "Кадры этой эпохи останутся на этом ПК (локальный ИИ Ollama, если нужен)." : needsOk && !$("#e-cloudok").checked ? "Комнаты и улица: в облако только с отдельного разрешения ниже; без него — только Ollama." : "Спорные кадры могут уйти в облачный ИИ (Настройки → ИИ) в пределах бюджета.";
+    // rooms and the nursery: the status of the check and the sheet are shown for the SAVED role (the server decides by what is saved)
+    const showEmpty = emptyRole && !nc.checked && EP.e.role === role;
+    $("#e-emptyrow").style.display = showEmpty ? "" : "none";
+    if (showEmpty && !EP.emptyLoaded) { EP.emptyLoaded = true; emptyBlockLoad(); }
+    $("#e-cloudtext").textContent = nc.checked ? "Кадры этой эпохи останутся на этом ПК (локальный ИИ Ollama, если нужен)." : emptyRole ? (EP.e.role === role ? "В облако уходят только кадры без людей: сначала проверка на этом ПК, потом листок, где вы подтверждаете. Кадры клипов по движению не уходят никогда." : "Сохраните эпоху с этой ролью: тогда можно проверить кадры на людей.") : needsOk && !$("#e-cloudok").checked ? "Улица: в облако только с отдельного разрешения ниже; без него — только Ollama." : "Спорные кадры могут уйти в облачный ИИ (Настройки → ИИ) в пределах бюджета.";
   };
   $("#e-cloudok").addEventListener("change", () => { upd(); EP.dirty = true; });
   $("#e-role").addEventListener("change", () => { upd(); EP.dirty = true; });
@@ -979,11 +983,22 @@ function zaiFill() {
   if (p.name && !name.value.trim()) { name.value = p.name; EP.dirty = true; }
 }
 
+async function emptyBlockLoad() {
+  const box = $("#e-empty");
+  if (!box) return;
+  try { box.innerHTML = emptyBlockHtml(await api("/api/empty/" + EP.id)); } catch (er) { box.textContent = "❌ " + er.message; }
+}
+
 async function zoneAsk() {
   if (EP.frameDay == null) return alert("Нет кадра: запустите этап «Эпохи»");
   const btn = $("#zai-btn"), msg = $("#zai-msg");
-  btn.disabled = true; EP.proposal = null; zoneRedraw();
   const prov = $("#zai-prov").value;
+  // a room or the nursery may ask the cloud only about frames that were checked for people and confirmed on the sheet
+  if (prov === "gemini" && EP.e.cloud_policy === "empty_only") {
+    const ok = await emptySheet([EP.id], "в Gemini", { [EP.id]: epName(EP.e) });
+    if (!ok || !ok.has(EP.id)) return;
+  }
+  btn.disabled = true; EP.proposal = null; zoneRedraw();
   const t0 = Date.now();
   // who is really asked and the usual time come from the journal of questions (the server chooses the model)
   let who = "", usual = "";
@@ -1130,6 +1145,17 @@ document.addEventListener("click", async (e) => {
       case "zchecked": {
         if (EP.dirty && !(await saveEpoch(false))) return;
         await api(`/api/epoch/${EP.id}/zones_checked`, {}); toast("✅ зоны отмечены как проверенные"); await rerender(); break;
+      }
+      case "eempcheck": {
+        const out = $("#e-empmsg"); out.textContent = "⏳ проверяю кадры на людей (до пары минут)…"; b.disabled = true;
+        try { $("#e-empty").innerHTML = emptyBlockHtml(await api(`/api/empty/${EP.id}/check`, {})); } catch (er) { out.textContent = "❌ " + er.message; b.disabled = false; }
+        break;
+      }
+      case "eempsheet": {
+        const ok = await emptySheet([EP.id], "в облако", { [EP.id]: epName(EP.e) });
+        if (ok && ok.size) toast("✅ Кадры подтверждены на час");
+        await emptyBlockLoad();
+        break;
       }
       case "eshiftrun": {
         const out = $("#e-shiftres"); out.textContent = "⏳ считаю…"; b.disabled = true;

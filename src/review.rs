@@ -376,7 +376,7 @@ pub fn write_manifest(conn: &Connection, cfg: &Config) -> Result<PathBuf, String
         })
         .collect();
     let doc = json!({
-        "about": "Queue of odd clips for an AI check. Look ONLY at items with claude_may_view = true (the project's cloud rule: no nursery, no rooms or street without consent, no people). Frames lie next to this file.",
+        "about": "Queue of odd clips for an AI check. Look ONLY at items with claude_may_view = true (the project's cloud rule: no clips of rooms or the nursery, no street without consent, no people). Frames lie next to this file.",
         "how_to_answer": {
             "method": "POST", "url": format!("http://{}/api/review/<id>/analysis", cfg.ui.listen), "headers": { "X-Camclean": "1", "Content-Type": "application/json" },
             "body": { "class": "person|predator|wild|pet|poultry|bird|noise|nothing|unclear", "species": "fox", "unusual": true, "confidence": 0.8, "description": "по-русски, до 30 слов", "boxes": [{ "label": "лиса", "x0": 0.1, "y0": 0.2, "x1": 0.3, "y1": 0.5 }] },
@@ -466,7 +466,9 @@ mod tests {
         let cfg = Config::default();
         assert!(leave_refusal(&c, &cfg, 10, false).is_none(), "a garden may go");
         assert!(leave_refusal(&c, &cfg, 11, false).unwrap().contains("детская"));
-        assert!(leave_refusal(&c, &cfg, 12, false).unwrap().contains("комнаты"), "a room needs the owner's consent");
+        assert!(leave_refusal(&c, &cfg, 12, false).unwrap().contains("по движению"), "a room's clips never go: only checked empty frames of the epoch do");
+        c.execute("UPDATE epochs SET cloud_ok=1 WHERE id=12", []).unwrap();
+        assert!(leave_refusal(&c, &cfg, 12, false).is_some(), "not even with the old consent flag");
         assert!(leave_refusal(&c, &cfg, 10, true).unwrap().contains("человек"));
     }
 

@@ -143,6 +143,7 @@ async fn settings_get(State(app): State<Shared>) -> ApiResult {
     let a = &c.ai;
     Ok(Json(json!({
         "budget_eur": a.budget_eur, "cloud": a.cloud_mode(), "cloud_people": a.cloud_people, "min_conf": a.min_conf, "never_cloud_roles": a.never_cloud_roles,
+        "empty_gate": { "person_conf": crate::emptygate::Params::of(&c).conf, "passes": crate::emptygate::Params::of(&c).passes },
         "ollama": { "enabled": a.ollama.enabled, "url": a.ollama.url, "model": a.ollama.model, "threads": a.ollama.threads, "timeout_secs": a.ollama.timeout_secs },
         "gemini": { "model": a.gemini.model, "key_env": a.gemini.key_env, "key_file": a.gemini.key_file, "key_ok": key_ok, "key_source": key_src,
                     "usd_in_per_m": a.gemini.usd_in_per_m, "usd_out_per_m": a.gemini.usd_out_per_m, "eur_per_usd": a.gemini.eur_per_usd,

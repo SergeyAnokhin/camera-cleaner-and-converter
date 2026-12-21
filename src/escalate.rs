@@ -1321,14 +1321,15 @@ mod tests {
         let g = providers::Gemini::with_key(&cfg, "k");
         assert!(ask_checked(&conn, &cfg, &g, &[item(12, "cat")], b"j", "q").is_err(), "a room without consent");
         conn.execute("UPDATE epochs SET cloud_ok=1 WHERE id=12", []).unwrap();
-        assert!(ask_checked(&conn, &cfg, &g, &[item(12, "cat")], b"j", "q").is_ok(), "a room with consent");
+        let e = ask_checked(&conn, &cfg, &g, &[item(12, "cat")], b"j", "q").unwrap_err();
+        assert!(e.contains("по движению"), "a room's clips never go, consent or not (only checked empty frames of the epoch do): {e}");
         conn.execute("UPDATE epochs SET no_cloud=1 WHERE id=11", []).unwrap();
         assert!(ask_checked(&conn, &cfg, &g, &[item(11, "cat")], b"j", "q").is_err(), "the epoch's own ban, read at send time");
         assert!(ask_checked(&conn, &cfg, &g, &[item(12, "person")], b"j", "q").is_err(), "a person-like box stays local");
         let mut dry = cfg.clone();
         dry.ai.cloud = "dry".into();
         assert!(ask_checked(&conn, &dry, &g, &[item(12, "cat")], b"j", "q").is_err(), "dry run sends nothing");
-        assert_eq!(m.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(m.hits.load(Ordering::SeqCst), 0, "not one request went out");
     }
 
     #[test]

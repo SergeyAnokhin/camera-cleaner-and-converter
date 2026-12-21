@@ -188,7 +188,8 @@ pub struct Ai {
     pub budget_eur: f64,
     /// Kept for older files; the order is fixed: local first, then the cloud.
     pub order: Vec<String>,
-    /// Roles whose frames never leave the PC (the nursery is refused in code whatever this says).
+    /// Roles whose frames never leave the PC. Rooms and the nursery are not here by default: they go only as
+    /// person-free frames checked locally and confirmed by the user (`ai::cloud_policy`); put a role here to stop that too.
     pub never_cloud_roles: Vec<String>,
     /// `off` - no cloud; `dry` (default) - grids and forecast only, nothing is sent; `on` - send.
     pub cloud: String,
@@ -198,6 +199,24 @@ pub struct Ai {
     pub min_conf: f64,
     pub ollama: Ollama,
     pub gemini: Gemini,
+    /// The local "no people in the frame" check for rooms and the nursery (`emptygate`).
+    pub empty_gate: EmptyGate,
+}
+
+/// Settings of the check that lets a room or nursery frame leave the PC. Unsafe values are clamped when used.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct EmptyGate {
+    /// A person score at or above this makes a frame "not empty". Used at most 0.10 whatever is written here.
+    pub person_conf: f32,
+    /// 3 = the whole frame, 2x2 overlapping fragments and the mirrored frame; 2 = without the mirror; 1 = the whole frame only.
+    pub passes: u8,
+}
+
+impl Default for EmptyGate {
+    fn default() -> Self {
+        Self { person_conf: 0.08, passes: 3 }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -238,12 +257,13 @@ impl Default for Ai {
         Self {
             budget_eur: 10.0,
             order: vec!["ollama".into(), "gemini".into()],
-            never_cloud_roles: vec!["nursery".into()],
+            never_cloud_roles: vec![],
             cloud: "dry".into(),
             cloud_people: false,
             min_conf: 0.6,
             ollama: Ollama::default(),
             gemini: Gemini::default(),
+            empty_gate: EmptyGate::default(),
         }
     }
 }

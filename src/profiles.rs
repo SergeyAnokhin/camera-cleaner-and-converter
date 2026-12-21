@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 /// (id, emoji, label, one-line meaning). Methods per role: docs/methods.md.
 pub const ROLES: &[(&str, &str, &str, &str)] = &[
-    ("nursery", "🧸", "Детская", "мягкая чистка: мусор — только длинная статика; облачный ИИ выключен всегда"),
+    ("nursery", "🧸", "Детская", "мягкая чистка: мусор — только длинная статика; в облако уходят только кадры без людей после проверки и вашего подтверждения"),
     ("garden", "🌳", "Сад / двор", "шумовая маска и зоны; мусор — нет движущегося человека или зверя"),
     ("coop", "🐔", "Курятник", "куры — фон; остаётся 1 лучший клип в день, люди и хищники"),
     ("trap", "🐀", "Ловушки / зверь", "любое пятно на земле ночью важно; мягко к зверям"),
@@ -28,10 +28,20 @@ pub fn role_ok(role: &str) -> bool {
     role.is_empty() || ROLES.iter().any(|r| r.0 == role)
 }
 
-/// Cloud AI is never used on the nursery; other epochs can be banned by the user; rooms and the
-/// street need the user's consent (`cloud_ok`). Same rule as at the moment of sending (`ai::cloud_refusal`).
+/// May the clips of this epoch (frames picked by motion) go to the cloud? Rooms and the nursery: no, only person-free
+/// frames checked locally go (`cloud_policy`); the street needs the user's consent (`cloud_ok`); any epoch can be banned.
+/// Same rule as at the moment of sending (`ai::cloud_refusal`).
 pub fn cloud_allowed(role: &str, no_cloud: bool, cloud_ok: bool) -> bool {
     crate::ai::cloud_refusal(role, no_cloud, cloud_ok, &[]).is_none()
+}
+
+/// `deny`, `allow` or `empty_only` for the epoch screen (the settings' list of banned roles is applied by the caller).
+pub fn cloud_policy_name(role: &str, no_cloud: bool, cloud_ok: bool) -> &'static str {
+    match crate::ai::cloud_policy(role, no_cloud, cloud_ok, &[]) {
+        crate::ai::Policy::Deny(_) => "deny",
+        crate::ai::Policy::Allow => "allow",
+        crate::ai::Policy::EmptyOnly => "empty_only",
+    }
 }
 
 pub struct EpochRow {
@@ -359,7 +369,7 @@ pub fn timeline(conn: &Connection, camera_id: i64) -> rusqlite::Result<Value> {
         epochs.push(json!({
             "id": e.id, "idx": i, "start": start, "end": end, "span_days": end - start + 1, "active_days": active,
             "clips": clips, "bytes": ebytes, "name": e.name, "role": e.role, "note": e.note, "no_cloud": e.no_cloud, "cloud_ok": e.cloud_ok,
-            "cloud_allowed": cloud_allowed(&e.role, e.no_cloud, e.cloud_ok), "confirmed": e.confirmed || i == 0, "origin": e.origin,
+            "cloud_allowed": cloud_allowed(&e.role, e.no_cloud, e.cloud_ok), "cloud_policy": cloud_policy_name(&e.role, e.no_cloud, e.cloud_ok), "confirmed": e.confirmed || i == 0, "origin": e.origin,
             "zones": serde_json::from_str::<Value>(&e.zones).unwrap_or(json!([])), "frames": frames, "samples": samples,
             "boundary": boundary, "score": e.score, "draft": drafts.get(&e.id).cloned().unwrap_or(Value::Null),
             "alarm": crate::alarm::summary(conn, e.id, None),
@@ -913,12 +923,18 @@ mod tests {
     }
 
     #[test]
-    fn nursery_never_goes_to_cloud() {
-        assert!(!cloud_allowed("nursery", false, true));
+    fn clips_of_rooms_and_the_nursery_never_go_to_cloud() {
+        assert!(!cloud_allowed("nursery", false, true), "clips of a nursery never go");
+        assert_eq!(cloud_policy_name("nursery", false, false), "empty_only");
+        assert_eq!(cloud_policy_name("room", false, false), "empty_only");
+        assert_eq!(cloud_policy_name("garden", false, false), "allow");
+        assert_eq!(cloud_policy_name("garden", true, false), "deny");
         assert!(!cloud_allowed("garden", true, false));
         assert!(cloud_allowed("garden", false, false));
-        assert!(!cloud_allowed("room", false, false), "rooms need consent");
-        assert!(cloud_allowed("room", false, true));
+        assert!(!cloud_allowed("room", false, false), "clips of rooms never go");
+        assert!(!cloud_allowed("room", false, true), "not even with the old consent flag");
+        assert!(!cloud_allowed("street", false, false), "the street needs consent");
+        assert!(cloud_allowed("street", false, true));
     }
 
     #[test]

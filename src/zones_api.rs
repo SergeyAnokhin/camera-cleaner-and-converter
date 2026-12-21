@@ -3,6 +3,7 @@
 
 use crate::providers::{Gemini, Ollama, Provider};
 use crate::web::{bad, internal, ApiResult, Shared};
+use crate::emptygate::{self, Gate};
 use crate::{ai, db, epochs, profiles, zonesuggest};
 use axum::extract::{Path, State};
 use axum::routing::post;
@@ -25,7 +26,8 @@ async fn draft_clear(State(app): State<Shared>, Path(id): Path<i64>) -> ApiResul
     Ok(Json(json!({ "ok": true })))
 }
 
-/// Why the cloud cannot be used for this epoch right now (`None` = it can).
+/// Why the cloud cannot be used for this epoch's clips (pictures picked by motion) right now (`None` = it can).
+/// Rooms and the nursery never: a frame around an event is where a person is.
 pub(crate) fn cloud_blocker(conn: &Connection, cfg: &crate::config::Config, epoch_id: i64) -> Option<String> {
     if cfg.ai.cloud_mode() != "on" {
         return Some("облачный ИИ не включён (Настройки → ИИ)".into());
@@ -33,6 +35,22 @@ pub(crate) fn cloud_blocker(conn: &Connection, cfg: &crate::config::Config, epoc
     if let Some(why) = ai::epoch_refusal(conn, cfg, epoch_id) {
         return Some(why);
     }
+    budget_blocker(conn, cfg)
+}
+
+/// The same for a question about a still frame of the epoch (the zone hint): a room or the nursery may ask it about a
+/// frame that was checked for people and confirmed on the sheet, and about nothing else.
+pub(crate) fn frame_blocker(conn: &Connection, cfg: &crate::config::Config, epoch_id: i64) -> Option<String> {
+    if cfg.ai.cloud_mode() != "on" {
+        return Some("облачный ИИ не включён (Настройки → ИИ)".into());
+    }
+    if let Gate::Refused(why) = emptygate::gate_for_epoch(conn, cfg, epoch_id) {
+        return Some(why);
+    }
+    budget_blocker(conn, cfg)
+}
+
+fn budget_blocker(conn: &Connection, cfg: &crate::config::Config) -> Option<String> {
     if crate::providers::gemini_key_source(&cfg.ai.gemini).0 {
         let (spent, est) = (ai::spent(conn, "gemini").unwrap_or(0.0), ai::est_request_eur(conn, cfg));
         if spent + est > cfg.ai.budget_eur {
@@ -110,7 +128,7 @@ async fn suggest(State(app): State<Shared>, Path(id): Path<i64>, Json(v): Json<V
         }
         // Which model: "auto" takes the cloud one when this epoch may go there (it is quicker and
         // costs a fraction of a cent), else the local one. The gate is the one every cloud picture passes.
-        let blocker = cloud_blocker(&conn, &cfg, id);
+        let blocker = frame_blocker(&conn, &cfg, id);
         let cloud = match want.as_str() {
             "gemini" => {
                 if let Some(b) = &blocker {
@@ -121,7 +139,22 @@ async fn suggest(State(app): State<Shared>, Path(id): Path<i64>, Json(v): Json<V
             "ollama" => false,
             _ => blocker.is_none(),
         };
-        let jpeg = zonesuggest::picture(&cfg.tools.ffmpeg, &frame)?;
+        let (day, jpeg) = match (cloud, emptygate::gate_for_epoch(&conn, &cfg, id)) {
+            // a room or the nursery: the middle one of the frames the user confirmed, and a last look at the picture itself
+            (true, Gate::Cleared(frames)) => {
+                let c = &frames[frames.len() / 2];
+                let tmp = std::path::Path::new(&cfg.storage.cache).join("ai").join(format!("zones-{}.jpg", std::process::id()));
+                let _ = std::fs::create_dir_all(tmp.parent().unwrap_or(std::path::Path::new(".")));
+                std::fs::write(&tmp, emptygate::read_cleared(c)?).map_err(|e| e.to_string())?;
+                let jpeg = zonesuggest::picture(&cfg.tools.ffmpeg, &tmp);
+                let _ = std::fs::remove_file(&tmp);
+                let jpeg = jpeg?;
+                emptygate::recheck_bytes(&cfg, &jpeg, zonesuggest::PICTURE_W)?;
+                (c.day, jpeg)
+            }
+            (true, Gate::Refused(why)) => return Err(format!("в облако нельзя: {why}")),
+            _ => (day, zonesuggest::picture(&cfg.tools.ffmpeg, &frame)?),
+        };
         let provider: Box<dyn Provider> = if cloud { Box::new(Gemini::connect(&cfg)?) } else { Box::new(Ollama::connect(&cfg.ai.ollama)?) };
         let logged = crate::ailog::Logged { inner: provider.as_ref(), cfg: &cfg, kind: "zones" };
         let out = zonesuggest::suggest(&logged, &jpeg, &role);

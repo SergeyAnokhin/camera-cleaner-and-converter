@@ -597,3 +597,16 @@ body.ze-open { overflow: hidden; }
 .al-pics { margin-top: 8px; }
 .al-pics button.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
 .badge.al-after { margin-left: 4px; }
+
+/* the sheet "Эти кадры уйдут в облако" (rooms and the nursery; bridge.js) */
+.es-win { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 20px; width: min(1100px, 100%); box-shadow: 0 10px 40px #0006; }
+.es-win h3 { margin-top: 0; }
+.es-sec { margin: 12px 0 16px; padding-top: 8px; border-top: 1px solid var(--line); }
+.es-sec h4 { margin: 0 0 6px; }
+.es-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; }
+.es-fig { margin: 0; border: 2px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--panel2); }
+.es-fig img { width: 100%; display: block; aspect-ratio: 16 / 9; object-fit: cover; background: var(--panel2); }
+.es-fig figcaption { display: flex; justify-content: space-between; align-items: center; padding: 3px 8px; font-size: .8125rem; color: var(--muted); }
+.es-fig figcaption button { border: 0; background: transparent; cursor: pointer; font-size: 1rem; color: var(--bad); padding: 2px 6px; }
+.es-fig.off { opacity: .35; border-style: dashed; }
+.es-fig.off img { filter: grayscale(1); }

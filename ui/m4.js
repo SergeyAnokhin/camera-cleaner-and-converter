@@ -58,7 +58,7 @@ function aiHtml() {
       ${kpi(`<span class="badge ${mode[1]}">${mode[0]}</span>`, "☁️ " + esc(C.model), C.key_ok ? `🔑 ключ: ${esc(C.key_source)}` : `🔑 ключа нет (${esc(C.key_source)})`)}
     </div>
     <table><tr><th></th><th>Камера и эпоха</th><th>Роль</th><th class="n" title="Спорные клипы детектора; в курятнике — также его уверенные «звери»: YOLO принимает кур за собак, кошек и овец">В ИИ</th><th class="n">Ollama</th><th>Облако</th><th>Итог ИИ</th><th class="n" title="Клипы, которые ffmpeg не читает (битый mp4)">Не читаются</th></tr>${rows}</table>
-    ${banned.length ? `<p class="muted">🔒 <b>Облако запрещено</b> для: ${banned.map((e) => `${esc(e.camera)} · ${esc(e.name || "эпоха")} (${esc(e.cloud_refusal)})`).join("; ")}. Их спорные клипы разбирает только Ollama. Разрешение для комнат и улицы — на экране эпохи.</p>` : ""}
+    ${banned.length ? `<p class="muted">🔒 <b>Облако запрещено</b> для: ${banned.map((e) => `${esc(e.camera)} · ${esc(e.name || "эпоха")} (${esc(e.cloud_refusal)})`).join("; ")}. Их спорные клипы разбирает только Ollama. Комнаты и детская идут в облако только пустыми кадрами эпохи (не клипами), улица — с разрешением на экране эпохи.</p>` : ""}
     <div class="toolbar">
       <label><input type="checkbox" id="ai-local" ${aiLocal ? "checked" : ""} ${L.enabled ? "" : "disabled"}> 🖥️ Ollama (${esc(L.model)})</label>
       <label><input type="checkbox" id="ai-cloud" ${aiCloud ? "checked" : ""} ${C.mode === "off" ? "disabled" : ""}> ☁️ облако (${C.mode === "on" ? "отправка" : C.mode === "dry" ? "сухой прогон: только сетки и прогноз" : "выключено"})</label>
