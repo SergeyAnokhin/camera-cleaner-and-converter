@@ -52,6 +52,9 @@ h3 { margin: 26px 0 8px; font-size: 1.125rem; }
 .kpi.bad b { color: var(--bad); }
 .kpi.warn b { color: var(--warn); }
 td.warn-cell { color: var(--warn); }
+td.bad-cell { color: var(--bad); }
+.bshift { margin-bottom: 6px; }
+td.nowrap { white-space: nowrap; }
 table.eptable { font-size: .875rem; margin: 8px 0 14px; }
 table.eptable th, table.eptable td { padding: 5px 9px; vertical-align: middle; }
 .enums span { white-space: nowrap; }

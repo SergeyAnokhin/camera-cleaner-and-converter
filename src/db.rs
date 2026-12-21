@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use std::path::Path;
 
 /// Current schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 14;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE cameras (
@@ -498,6 +498,37 @@ const SCHEMA_V13: &str = "
 ALTER TABLE epochs ADD COLUMN inherited INTEGER NOT NULL DEFAULT 0;
 ";
 
+/// Collaboration with Claude Code on the epochs: the shift between neighbouring frames (cached pairs) and the
+/// drafts of boundary decisions. A draft changes nothing by itself: the user accepts it, and only then the
+/// existing merge / move actions run.
+const SCHEMA_V14: &str = "
+CREATE TABLE IF NOT EXISTS epoch_shift (
+  camera_id INTEGER NOT NULL,
+  day_a INTEGER NOT NULL,                 -- the earlier frame (days since 1970-01-01)
+  day_b INTEGER NOT NULL,                 -- the later frame
+  dx REAL NOT NULL, dy REAL NOT NULL,     -- how far the content moved, percent of the frame width
+  rot REAL NOT NULL,                      -- turn of the content, degrees (positive = clockwise)
+  score REAL NOT NULL,                    -- correlation of the gradient maps at the best place
+  peak REAL NOT NULL,                     -- best peak / best other place
+  overlap REAL NOT NULL,                  -- shared share of the frame area
+  kind TEXT NOT NULL,                     -- same | nudge | moved | unmatched
+  at INTEGER NOT NULL,
+  PRIMARY KEY (camera_id, day_a, day_b)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS boundary_drafts (
+  camera_id INTEGER NOT NULL,
+  boundary_day INTEGER NOT NULL,          -- first day of the epoch that starts at this boundary
+  action TEXT NOT NULL,                   -- keep | merge | move
+  move_to INTEGER,                        -- the new first day for `move`
+  cause TEXT NOT NULL,
+  confidence REAL NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'claude',
+  created INTEGER NOT NULL,
+  PRIMARY KEY (camera_id, boundary_day)
+) WITHOUT ROWID;
+";
+
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -558,6 +589,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         }
         if v < 13 {
             conn.execute_batch(SCHEMA_V13)?;
+        }
+        if v < 14 {
+            conn.execute_batch(SCHEMA_V14)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
     })();

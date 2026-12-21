@@ -9,6 +9,7 @@ mod analysis;
 mod backup;
 mod backup_api;
 mod blocks;
+mod boundaries;
 mod config;
 mod convert;
 mod convert_api;
@@ -30,6 +31,7 @@ mod monthly;
 mod monthly_api;
 mod motion;
 mod mp4fix;
+mod pic;
 mod profiles;
 mod providers;
 mod quarantine;
@@ -37,6 +39,7 @@ mod resume;
 mod review;
 mod review_api;
 mod scene;
+mod shift;
 mod stage;
 mod stage_api;
 mod sys;
@@ -65,6 +68,7 @@ const STAGES: &[(&str, bool, &str)] = &[
     ("convert", true, "🎞️ Пережатие оставшегося в H.265 [--trial] [--limit N]; боевой режим — только в настройках"),
     ("monthly", true, "📅 Раз в месяц: новые клипы по цепочке [--plan] [--cloud]"),
     ("backup", true, "💾 Копия всего, что введено руками (настройки, эпохи, зоны, вердикты)"),
+    ("shift-bench", true, "📐 Мерка сдвига: сверка с эталоном (локально): <камера> [эталон.json]"),
     ("restore", true, "↩️ Восстановление из копии: <файл> — показать, что изменится; <файл> --apply — выполнить"),
 ];
 
@@ -103,6 +107,7 @@ fn main() -> ExitCode {
         "monthly" => finish(monthly_cli()),
         "backup" => finish(backup_cli()),
         "restore" => finish(restore_cli()),
+        "shift-bench" => finish(shift_bench_cli()),
         other if STAGES.iter().any(|(c, ..)| *c == other) => {
             eprintln!("⚠️  «{other}» ещё не реализовано (см. docs/design.md §10)");
             ExitCode::from(2)
@@ -211,6 +216,15 @@ fn restore_cli() -> Result<(), String> {
         eprintln!("👀 Это только просмотр: ничего не изменено. Чтобы восстановить, добавьте --apply (перед этим состояние сохранится в отдельную копию).");
     }
     Ok(())
+}
+
+/// `shift-bench <camera> [reference.json]`: compares the shift measure with the reference scan in `local/research`.
+fn shift_bench_cli() -> Result<(), String> {
+    let (cfg, _) = load_config()?;
+    let args: Vec<String> = env::args().skip(2).collect();
+    let camera = args.first().ok_or("укажите камеру: camclean shift-bench <камера> [эталон.json]")?;
+    let reference = args.get(1).cloned().unwrap_or_else(|| "local/research/shift-scan/shift.json".into());
+    shift::bench(&cfg, camera, std::path::Path::new(&reference))
 }
 
 fn learn_cli() -> Result<(), String> {

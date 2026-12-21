@@ -2,7 +2,7 @@
 //! export to `profiles/<camera>.toml`. Everything here works on the database only.
 
 use crate::config::Config;
-use crate::{db, scene, timeparse};
+use crate::{db, scene, shift, timeparse};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -315,6 +315,7 @@ pub fn timeline(conn: &Connection, camera_id: i64) -> rusqlite::Result<Value> {
     let level = sens_get(conn, camera_id);
     let infos = load_days(conn, camera_id)?;
     let frames_ok = infos.len();
+    let weak_days: std::collections::HashSet<i64> = infos.iter().filter(|d| d.weak()).map(|d| d.day).collect();
     let (days, skipped) = comparable(infos);
     let gaps = scene::gaps(&days);
     let (thr_across, thr_drop) = scene::thresholds(&gaps, level);
@@ -341,6 +342,9 @@ pub fn timeline(conn: &Connection, camera_id: i64) -> rusqlite::Result<Value> {
             if r >= 1 && r < days.len() {
                 let mut b = gap_json(&scene::gap_at(&days, r));
                 b["gap_days"] = json!((days[r].day - days[r - 1].day - 1).max(0));
+                // how far the camera moved across the boundary (computed by the epochs stage or on request; Null = not yet)
+                let (before, after): (Vec<i64>, Vec<i64>) = (days[r.saturating_sub(2)..r].iter().map(|d| d.day).collect(), days[r..(r + 2).min(days.len())].iter().map(|d| d.day).collect());
+                b["shift"] = shift::boundary_pick(conn, camera_id, &before, &after).map(|s| shift::json_of(&s, weak_days.contains(&s.day_a) != weak_days.contains(&s.day_b))).unwrap_or(Value::Null);
                 b
             } else {
                 Value::Null

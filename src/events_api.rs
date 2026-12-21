@@ -76,7 +76,11 @@ pub fn collect(conn: &Connection, cfg: &crate::config::Config, limit: usize) -> 
         }
     }
     for p in exchange::list(cfg) {
-        let kind = if p["kind"] == "report" { "отчёт по архиву" } else { "роли и зоны" };
+        let kind = match p["kind"].as_str() {
+            Some("report") => "отчёт по архиву",
+            Some("boundaries") => "границы эпох",
+            _ => "роли и зоны",
+        };
         if let Some(t) = p["created"].as_i64() {
             out.push((t, "📤", format!("пакет для Claude Code подготовлен: {kind}")));
         }
@@ -84,6 +88,7 @@ pub fn collect(conn: &Connection, cfg: &crate::config::Config, limit: usize) -> 
             out.push((t, "📥", format!("ответ Claude Code принят в черновики: {kind}")));
         }
     }
+    out.extend(crate::boundaries::feed(conn, cfg));
     out.sort_by_key(|e| std::cmp::Reverse(e.0));
     out.truncate(limit);
     Ok(out)

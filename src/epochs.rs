@@ -6,7 +6,7 @@
 //! (and its picture in the cache) or was recorded as unreadable.
 
 use crate::config::Config;
-use crate::{db, profiles, scene, sys};
+use crate::{db, profiles, scene, shift, sys};
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::collections::{HashSet, VecDeque};
@@ -283,6 +283,12 @@ fn run(job: &Arc<EJob>, cfg: &Config, db_path: &Path, only: Option<Vec<String>>,
                 }
             }
             Err(x) => notes.push(format!("{name}: границы не предложены ({x})")),
+        }
+        // how far the camera moved across each boundary (resumable: every pair is stored at once)
+        match shift::compute_camera(&conn, cfg, *id, &|| job.cancel.load(Ordering::SeqCst)) {
+            Ok(n) if n > 0 => notes.push(format!("{name}: сдвиг через границы — пар кадров {n}")),
+            Ok(_) => {}
+            Err(x) => notes.push(format!("{name}: сдвиг не посчитан ({x})")),
         }
     }
     {

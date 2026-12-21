@@ -25,8 +25,10 @@ pub fn routes() -> Router<Shared> {
         .route("/api/epochs/camera/{name}/split", post(split))
         .route("/api/epochs/camera/{name}/trim", post(trim))
         .route("/api/epochs/camera/{name}/around", get(around))
+        .route("/api/epochs/camera/{name}/shift", post(shift_boundaries))
         .route("/api/epoch/{id}", get(detail).post(update))
         .route("/api/epoch/{id}/zones", get(zones_of))
+        .route("/api/epoch/{id}/shift", post(shift_inside))
         .route("/api/epoch/{id}/confirm", post(confirm))
         .route("/api/epoch/{id}/zones_checked", post(zones_checked))
         .route("/api/epoch/{id}/move", post(move_start))
@@ -191,6 +193,37 @@ async fn trim(State(app): State<Shared>, Path(name): Path<String>, Json(v): Json
     })
     .await?;
     Ok(Json(res))
+}
+
+/// Computes the shift across the camera's boundaries that have none yet (frames come from the cache; the share is not touched).
+async fn shift_boundaries(State(app): State<Shared>, Path(name): Path<String>) -> ApiResult {
+    let cfg = app.cfg.read().unwrap().clone();
+    let db_path = std::path::PathBuf::from(&cfg.storage.db);
+    let n = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let conn = db::open(&db_path).map_err(|e| e.to_string())?;
+        let id = camera_id(&conn, &name).map_err(|_| "камера не найдена в индексе".to_string())?;
+        crate::shift::compute_camera(&conn, &cfg, id, &|| false)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(bad)?;
+    Ok(Json(json!({ "ok": true, "computed": n })))
+}
+
+/// Did the view change inside the epoch? The chain of neighbouring frames (computed on request, pairs are kept).
+async fn shift_inside(State(app): State<Shared>, Path(id): Path<i64>) -> ApiResult {
+    let cfg = app.cfg.read().unwrap().clone();
+    let db_path = std::path::PathBuf::from(&cfg.storage.db);
+    let v = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let conn = db::open(&db_path).map_err(|e| e.to_string())?;
+        let (cam, from, to) = crate::zones_api::epoch_range(&conn, id)?;
+        let steps = crate::shift::epoch_chain(&conn, &cfg, cam, from, to - 1, &|| false)?;
+        Ok(crate::shift::chain_json(&steps))
+    })
+    .await
+    .map_err(internal)?
+    .map_err(bad)?;
+    Ok(Json(v))
 }
 
 #[derive(serde::Deserialize)]

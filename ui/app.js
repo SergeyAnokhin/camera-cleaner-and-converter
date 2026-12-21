@@ -273,6 +273,7 @@ async function pOverview() {
     </div>
     <h3>🗂️ Самые тяжёлые блоки к решению</h3>
     <div id="topblocks"><p class="muted">Загрузка…</p></div>
+    ${t.ep > EP_BUDGET ? `<div class="hint ${epCls(t.ep)}">${epBudgetNote(t.ep, "Эпох всего")}. Автоматически ничего не склеивается: откройте камеру с самым большим числом эпох и уберите слабые границы, либо разберём вместе в «🤝 Claude Code».</div>` : ""}
     <h3>📷 Камеры</h3>
     <table>
       <tr><th>Камера</th><th class="n">Объём</th><th></th><th class="n">Клипов</th><th>Период</th><th class="n" title="Доля объёма в часах, где ≥ ${OV.dense_clips} клипов: либо непрерывная запись (статика), либо шторм ложных срабатываний">Плотные часы</th><th class="n">Ночью</th><th class="n" title="Предложено к удалению (блоки, ждущие решения)">К удалению</th><th>Индекс</th></tr>
@@ -576,7 +577,7 @@ async function pEpochs() {
     <div class="kpis">
       ${kpi(int(t.ok), "🖼️ кадров готово", `из ${int(t.days)} дней с записью (${pct(t.ok, t.days)})`)}
       ${kpi(int(t.bad), "⚠️ дней без кадра", "битые или недоступные клипы", t.bad ? "" : "dim")}
-      ${kpi(int(t.ep), "📍 эпох всего", `границ между ними: ${int(t.bounds)}`)}
+      ${kpi(int(t.ep), "📍 Эпох всего", `из ориентира ${EP_BUDGET} · границ между ними: ${int(t.bounds)}`, epCls(t.ep))}
       ${kpi(t.bounds ? pct(t.conf, t.bounds) : "—", "✅ границ подтверждено", t.bounds ? `подтверждено ${int(t.conf)} из ${int(t.bounds)}, осталось проверить: ${int(t.bounds - t.conf)}` : "границ ещё нет", t.bounds ? "" : "dim")}
     </div>
     <h3>📷 Камеры</h3>
@@ -585,7 +586,7 @@ async function pEpochs() {
       ${cams.map((c) => `<tr class="click" data-go="#/epochs/${encodeURIComponent(c.name)}">
         <td><b>${esc(c.name)}</b></td><td class="n">${fb(c.bytes)}</td><td class="n">${int(c.days)}</td>
         <td style="min-width:150px"><div class="meter"><i style="width:${c.days ? (100 * c.frames_ok) / c.days : 0}%"></i></div><small class="muted">${int(c.frames_ok)} из ${int(c.days)}${c.frames_failed ? ` · без кадра ${int(c.frames_failed)}` : ""}</small></td>
-        <td class="n">${int(c.epochs)}</td><td class="n">${c.epochs > 1 ? `${int(c.confirmed)} / ${int(c.epochs - 1)}` : "—"}</td><td class="n">${c.epochs ? `${int(c.with_role)} / ${int(c.epochs)}` : "—"}</td>
+        <td class="n${c.epochs > EP_BAD ? " bad-cell" : c.epochs > EP_BUDGET ? " warn-cell" : ""}"${c.epochs > EP_BUDGET ? ` title="${esc(epBudgetNote(c.epochs, "У камеры эпох"))}"` : ""}><b>${int(c.epochs)}</b></td><td class="n">${c.epochs > 1 ? `${int(c.confirmed)} / ${int(c.epochs - 1)}` : "—"}</td><td class="n">${c.epochs ? `${int(c.with_role)} / ${int(c.epochs)}` : "—"}</td>
         <td>${c.frames_ok ? "Открыть →" : '<span class="muted">нет кадров</span>'}</td></tr>`).join("")}
     </table>
     ${await worklistHtml()}
@@ -665,6 +666,42 @@ function epochTable(eps, c) {
     </table>`;
 }
 
+// How far the camera moved across a boundary (src/shift.rs): what the numbers say about the cause.
+const EP_BUDGET = 30, EP_BAD = 40;
+const epCls = (n) => (n > EP_BAD ? "bad" : n > EP_BUDGET ? "warn" : "");
+const epBudgetNote = (n, what = "эпох") => (n > EP_BAD ? `❌ ${what}: ${int(n)} из ориентира ${EP_BUDGET} — это проблема, давайте разберём вместе` : n > EP_BUDGET ? `⚠️ ${what}: ${int(n)} из ориентира ${EP_BUDGET} — многовато, стоит убрать лишние границы` : "");
+const SHIFT_KIND = {
+  moved: ["📷", "камеру сдвинули", "bad"],
+  nudge: ["📷", "камеру слегка сдвинули", "warn"],
+  same: ["📦", "предмет или свет", "ok"],
+  unmatched: ["🏞️", "другая сцена", "bad"],
+};
+function shiftHtml(e) {
+  const s = e.boundary && e.boundary.shift;
+  if (!s) return `<div class="bshift muted" data-bshift="${e.id}">⏳ сдвиг камеры считается…</div>`;
+  const [ic, word, cls] = SHIFT_KIND[s.kind] || SHIFT_KIND.unmatched;
+  const view = s.kind === "unmatched" ? "сцена другая: совместить кадры не удалось" : "кадры совмещены";
+  const nums = s.kind === "unmatched" ? "" : `сдвиг ${nf(s.pct, 1)} %, поворот ${nf(s.rot, 1)}°, `;
+  return `<div class="bshift" data-bshift="${e.id}" title="Сравнены соседние кадры ${fday(s.day_a)} и ${fday(s.day_b)}: карта краёв, сдвиг в % ширины кадра. Сходство ${f2(s.score)}, пик ×${nf(s.peak, 1)}">
+    ↔️ ${nums}${view} · <span class="badge ${cls}">${ic} ${word}</span>
+    ${s.temporary ? ' <span class="badge ok" title="Камера стоит на месте, а картинка изменилась: вещь, свет или сезон. Граница ничего не даёт для зон, но автоматически не убирается: решаете вы">🕒 похоже на временное изменение</span>' : ""}</div>`;
+}
+// Fills in the shifts that are not computed yet (frames come from the cache), then redraws only those lines.
+async function shiftFill(name) {
+  if (!TL || TL.camera.name !== name) return;
+  const need = TL.epochs.slice(1).some((e) => e.boundary && !e.boundary.shift);
+  if (!need) return;
+  try {
+    await api(`/api/epochs/camera/${encodeURIComponent(name)}/shift`, {});
+    const fresh = await api("/api/epochs/camera/" + encodeURIComponent(name));
+    if (!TL || TL.camera.name !== name) return;
+    TL.epochs.forEach((e, i) => { e.boundary = fresh.epochs[i] && fresh.epochs[i].id === e.id ? fresh.epochs[i].boundary : e.boundary; });
+    TL.epochs.slice(1).forEach((e) => { const el = document.querySelector(`[data-bshift="${e.id}"]`); if (el) el.outerHTML = e.boundary ? shiftHtml(e) : ""; });
+  } catch (err) {
+    document.querySelectorAll("[data-bshift]").forEach((el) => { if (el.textContent.includes("считается")) el.textContent = "↔️ сдвиг не посчитан: " + err.message; });
+  }
+}
+
 function boundaryPanel(e, prev, cam) {
   const b = e.boundary;
   const fr = (day, cap) => `<figure><img loading="lazy" src="${frameUrl(cam.id, day)}" alt=""><figcaption>${cap} ${fday(day)}</figcaption></figure>`;
@@ -675,6 +712,7 @@ function boundaryPanel(e, prev, cam) {
       <div class="bnums">
         ${b ? `<div title="${esc(SIM_HELP)}">📏 сходство соседних дней (${fday(b.prev_day)} → ${fday(b.day)}): ${simBadge(b.adj)}</div>
         <div title="${esc(SIM_HELP)}">📐 сходство окон «до / после»: ${simBadge(b.across)}<br><small class="muted">внутри окон дни обычно похожи на ${f2(b.within)}; чем больше разрыв, тем увереннее граница</small></div>
+        ${shiftHtml(e)}
         ${b.gap_days >= 2 ? `<div>🕳️ перерыв в записи перед границей: <b>${int(b.gap_days)} дн.</b> <small class="muted">(камеру могли переставить в паузе)</small></div>` : ""}` : ""}
         <table class="mini"><tr><th></th><th class="n">Клипов</th><th class="n">Объём</th><th class="n">Длит.</th></tr>
           <tr><td>⬅️ до: ${esc(epName(prev))}</td><td class="n">${int(prev.clips)}</td><td class="n">${fb(prev.bytes)}</td><td class="n">${fdays(prev.span_days)}</td></tr>
@@ -698,10 +736,11 @@ async function pTimeline(name) {
     <h2>📍 ${esc(c.name)}: эпохи</h2>
     <p class="sub">${c.first_day ? `${fday(c.first_day)} – ${fday(c.last_day)}` : "нет записей"} · кадров: ${int(c.frames_ok)} из ${int(c.days_total)} дней${c.frames_failed ? ` (без кадра: ${int(c.frames_failed)})` : ""}</p>
     <div class="toolbar gd-flow">${gdFlowBtns({ step: "bounds", key: "b:" + c.name, primary: true, label: "➡️ Дальше: следующая камера", skipLabel: "⏭ Пропустить камеру" })}<span class="muted gd-hint" data-gdhint data-step="bounds" data-key="b:${esc(c.name)}"></span></div>
+    ${eps.length > EP_BUDGET ? `<div class="hint ${epCls(eps.length)}">${epBudgetNote(eps.length, "У этой камеры эпох")}. Кнопка «Убрать самые слабые границы» ниже оставляет не более N; сами границы автоматически не склеиваются.</div>` : ""}
     ${noFrames ? `<div class="hint warn">🖼️ Кадров этой камеры ещё нет. Запустите этап «Эпохи» на экране <a href="#/stages">🧭 Этапы</a>.</div>` : ""}
     <div class="hint">💡 <b>Что делать.</b> Идите по ленте сверху вниз. У каждой <b>границы</b> посмотрите два кадра («до» и «после»): если это действительно другое место или ракурс — <b>✅ подтвердите</b>; если граница ложная (в кадре просто люди, туман, смена освещения) — <b>🔗 уберите</b>; если дата неточна — <b>↔️ сдвиньте</b>. Потом откройте эпоху, <b>назовите её и выберите роль</b>. Границу, которой нет в ленте, можно добавить ниже. Ничего на шаре не меняется.</div>
     <div class="kpis">
-      ${kpi(int(eps.length), "📍 эпох", `подтверждено границ: ${confirmed} из ${Math.max(eps.length - 1, 0)}`)}
+      ${kpi(int(eps.length), "📍 эпох", `из ориентира ${EP_BUDGET} · подтверждено границ: ${confirmed} из ${Math.max(eps.length - 1, 0)}`, epCls(eps.length))}
       ${kpi(fb(c.bytes), "💾 объём камеры", `${int(c.files)} клипов`)}
       ${kpi(fdays((c.last_day - c.first_day + 1) || 0), "📅 период", "от первого до последнего дня")}
       ${kpi(`${eps.filter((e) => e.role).length} / ${eps.length}`, "🎭 эпох с ролью", "роль задаёт методику чистки")}
@@ -731,6 +770,7 @@ async function pTimeline(name) {
     <h3>🎞️ Лента эпох</h3>
     <div class="ribbon">${eps.map((e, i) => `${i ? boundaryPanel(e, eps[i - 1], c) : ""}${epochCard(e, c)}`).join("") || '<p class="muted">Эпох нет: после этапа «Эпохи» здесь появятся предложенные границы.</p>'}</div>
     <div class="savebar gd-flow">${gdFlowBtns({ step: "bounds", key: "b:" + c.name, primary: true, label: "➡️ Дальше: следующая камера", skipLabel: "⏭ Пропустить камеру" })}<span class="muted gd-hint" data-gdhint data-step="bounds" data-key="b:${esc(c.name)}"></span></div>`;
+  shiftFill(c.name);
 }
 
 function epochCard(e, cam) {
@@ -780,6 +820,8 @@ async function pEpoch(arg) {
       ${kpi(int(e.frames), "🖼️ кадров", "по одному в день")}
       ${b ? kpi(f2(b.across), "📐 сходство на границе", simWord(b.across)[0] + `; соседних дней ${f2(b.adj)}`) : kpi("—", "📐 сходство на границе", "первая эпоха: границы в начале нет", "dim")}
     </div>
+    <div class="card" id="e-shiftcard"><b>🧭 Ракурс внутри эпохи</b> <span class="muted">— менялся ли вид между соседними кадрами (до 150 кадров, считается по кнопке и запоминается)</span>
+      <div class="toolbar"><button data-act="eshiftrun">🔍 Проверить ракурс</button><span id="e-shiftres" class="muted"></span></div></div>
     <div class="hint ${e.importance === "high" ? "bad" : e.importance === "mid" ? "warn" : ""}">${IMPORTANCE[e.importance][0]} <b>Эпоха ${IMPORTANCE[e.importance][1]}:</b> ${int(e.span_days)} дн. (с записью ${int(e.active_days)}), ${int(e.clips)} клипов, ${fb(e.bytes)} — ${pct(e.clips, cam.files)} клипов камеры. ${IMPORTANCE[e.importance][3]}.</div>
     ${e.inherited && e.zones.length ? `<div class="hint warn">🟡 <b>Зоны унаследованы.</b> Эта эпоха начинается там, где в прежней разрезали период, и зоны, название и роль скопированы оттуда (камеру могли чуть сдвинуть). Выберите внизу кадры <b>из начала, середины и конца</b> этой эпохи, сдвиньте точки зон (режим «✋ двигать точки») или перерисуйте, затем нажмите «✅ Зоны подходят».
       <div class="toolbar"><button class="primary" data-act="zchecked">✅ Зоны подходят</button><span class="muted">Пока не нажато, эпоха остаётся в списке «🎯 Что уточнить».</span></div></div>` : ""}
@@ -1078,6 +1120,15 @@ document.addEventListener("click", async (e) => {
       case "zchecked": {
         if (EP.dirty && !(await saveEpoch(false))) return;
         await api(`/api/epoch/${EP.id}/zones_checked`, {}); toast("✅ зоны отмечены как проверенные"); await rerender(); break;
+      }
+      case "eshiftrun": {
+        const out = $("#e-shiftres"); out.textContent = "⏳ считаю…"; b.disabled = true;
+        try {
+          const r = await api(`/api/epoch/${EP.id}/shift`, {});
+          const big = r.biggest.map((x) => `${fday(x.day_b)}: ${nf(x.pct, 1)} %${x.rot ? `, ${nf(x.rot, 1)}°` : ""}`).join("; ");
+          out.innerHTML = r.steps < 2 ? "мало кадров для сравнения" : `шагов ${int(r.steps)}: без сдвига ${int(r.same)}, лёгкий сдвиг ${int(r.nudge)}, ракурс менялся ${int(r.moved)}, не сопоставлено ${int(r.lost)}${big ? `. Самые заметные: ${esc(big)}` : ""} ${r.moved ? "⚠️ зоны, нарисованные на одном кадре, подойдут не ко всей эпохе" : r.nudge >= 6 ? "⚠️ мелкие подёргивания: проверьте зоны" : "✅"}`;
+        } catch (er) { out.textContent = "❌ " + er.message; }
+        b.disabled = false; break;
       }
       case "econfirm": await api(`/api/epoch/${b.dataset.id}/confirm`, {}); toast("✅ граница подтверждена"); await rerender(); break;
       case "emerge":

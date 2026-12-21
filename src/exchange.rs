@@ -7,7 +7,8 @@
 //!   and it never changes an epoch. "Import" turns the accepted rows into drafts (`epoch_drafts`, source `claude`),
 //!   which the user still has to accept on the "Подтвердить" screen;
 //! * Claude is a cloud model, so the cloud rules apply to what goes into a package: never the nursery, never what
-//!   the epoch or the settings forbid; an epoch without a role goes only when the user says so explicitly;
+//!   the epoch or the settings forbid; an epoch without a role goes only when the user says so explicitly. The check
+//!   for frames of a boundary package is `frame_allowed` (one hook: the "no people in the frame" rule replaces it later);
 //! * no camera names or paths of the archive are written into a package.
 
 use crate::config::Config;
@@ -30,10 +31,10 @@ pub fn root(cfg: &Config) -> PathBuf {
 pub fn valid_id(id: &str) -> bool {
     let Some(rest) = id.strip_prefix('p') else { return false };
     let Some((secs, kind)) = rest.split_once('-') else { return false };
-    !secs.is_empty() && secs.len() <= 12 && secs.bytes().all(|b| b.is_ascii_digit()) && matches!(kind, "epochs" | "report")
+    !secs.is_empty() && secs.len() <= 12 && secs.bytes().all(|b| b.is_ascii_digit()) && matches!(kind, "epochs" | "report" | "boundaries")
 }
 
-fn dir_of(cfg: &Config, id: &str) -> Result<PathBuf, String> {
+pub(crate) fn dir_of(cfg: &Config, id: &str) -> Result<PathBuf, String> {
     if !valid_id(id) {
         return Err("неверное имя пакета".into());
     }
@@ -55,6 +56,23 @@ pub fn day_iso(day: i64) -> String {
 }
 
 // ---------------------------------------------------------------- what can be sent
+
+/// May a frame of this epoch go to Claude Code (a cloud model) in a boundary package?
+/// Until the "no people in the frame" check exists (stage E of the collaboration plan), rooms, the nursery and
+/// epochs without a role never go, whatever the consent flag says; for the rest the usual cloud rules apply
+/// (`ai::cloud_refusal`: the epoch's ban, the settings, rooms and the street only with consent).
+pub fn frame_allowed(conn: &Connection, cfg: &Config, epoch_id: i64) -> Result<(), String> {
+    let (role, ..) = ai::epoch_cloud_row(conn, epoch_id).map_err(|e| e.to_string())?.ok_or("эпоха не найдена")?;
+    match role.as_str() {
+        "" => return Err("у эпохи нет роли: её кадры не отправляются".into()),
+        "nursery" | "room" => return Err("детская и комнаты: кадры уйдут только после проверки «людей нет»".into()),
+        _ => {}
+    }
+    match ai::epoch_refusal(conn, cfg, epoch_id) {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
+}
 
 /// Epochs that still need a role or zones, and whether they may go into a package.
 pub fn candidates(conn: &Connection, cfg: &Config) -> rusqlite::Result<Vec<Value>> {
@@ -91,11 +109,11 @@ fn epoch_bytes(conn: &Connection, epoch_id: i64) -> Result<i64, String> {
 
 // ---------------------------------------------------------------- packages
 
-fn new_id(kind: &str) -> String {
+pub(crate) fn new_id(kind: &str) -> String {
     format!("p{}-{kind}", db::now())
 }
 
-fn write(dir: &Path, name: &str, body: &str) -> Result<(), String> {
+pub(crate) fn write(dir: &Path, name: &str, body: &str) -> Result<(), String> {
     std::fs::write(dir.join(name), body).map_err(|e| format!("не записать {name}: {e}"))
 }
 
@@ -238,10 +256,10 @@ pub fn create_report(conn: &Connection, cfg: &Config) -> Result<Value, String> {
     Ok(package_info(cfg, &id))
 }
 
-fn package_info(cfg: &Config, id: &str) -> Value {
+pub(crate) fn package_info(cfg: &Config, id: &str) -> Value {
     let dir = root(cfg).join(id);
     let meta: Value = std::fs::read_to_string(dir.join("meta.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
-    let state = if dir.join("imported.json").exists() {
+    let state = if dir.join("imported.json").exists() || (meta["kind"] == "boundaries" && dir.join("decisions.json").exists()) {
         "imported"
     } else if dir.join("result.json").exists() || (meta["kind"] == "report" && dir.join("report.md").exists()) {
         "answered"
@@ -250,7 +268,7 @@ fn package_info(cfg: &Config, id: &str) -> Value {
     };
     let task = dir.join("task.md");
     json!({
-        "id": id, "kind": meta["kind"], "created": meta["created"], "epochs": meta["epochs"], "state": state,
+        "id": id, "kind": meta["kind"], "created": meta["created"], "epochs": meta["epochs"], "boundaries": meta["boundaries"], "cameras": meta["cameras"], "parent": meta["parent"], "state": state,
         "dir": dir.display().to_string(), "task": task.display().to_string(),
         "prompt": format!("Прочитай файл {} и выполни задание из него. Результат запиши в ту же папку.", task.display()),
     })
@@ -260,6 +278,12 @@ fn package_info(cfg: &Config, id: &str) -> Value {
 pub fn imported_at(cfg: &Config, id: &str) -> Option<i64> {
     let dir = dir_of(cfg, id).ok()?;
     read_json(&dir.join("imported.json"))?["at"].as_i64()
+}
+
+/// `epochs`, `report` or `boundaries` (from the package's own `meta.json`).
+pub fn kind_of(cfg: &Config, id: &str) -> Option<String> {
+    let dir = dir_of(cfg, id).ok()?;
+    read_json(&dir.join("meta.json"))?["kind"].as_str().map(str::to_string)
 }
 
 /// All packages, newest first.
@@ -280,7 +304,7 @@ pub struct Answer {
     pub zones: Value,
 }
 
-fn clean(s: &str, max: usize) -> String {
+pub(crate) fn clean(s: &str, max: usize) -> String {
     s.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(max).collect()
 }
 
@@ -325,7 +349,7 @@ pub fn parse_result(v: &Value, allowed: &HashSet<i64>) -> (Vec<Answer>, Vec<Stri
     (ok, errs)
 }
 
-fn read_json(path: &Path) -> Option<Value> {
+pub(crate) fn read_json(path: &Path) -> Option<Value> {
     let text = std::fs::read_to_string(path).ok()?;
     if text.len() > 2_000_000 {
         return None;
@@ -344,6 +368,11 @@ pub fn detail(cfg: &Config, id: &str) -> Result<Value, String> {
         return Err("пакет не найден".into());
     }
     let mut v = package_info(cfg, id);
+    if v["kind"] == "boundaries" {
+        // the rows of a boundary answer need the database (names, states): `boundaries::enrich`
+        v["report"] = std::fs::read_to_string(dir.join("report.md")).ok().map(|t| Value::String(t.chars().take(60_000).collect())).unwrap_or(Value::Null);
+        return Ok(v);
+    }
     let (rows, errs) = match read_json(&dir.join("result.json")) {
         Some(r) => parse_result(&r, &sent_ids(&dir)),
         None if dir.join("result.json").exists() => (vec![], vec!["result.json не читается как JSON".into()]),
