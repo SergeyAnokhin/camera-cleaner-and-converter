@@ -1177,6 +1177,23 @@ pub fn rollback(conn: &mut Connection, cfg: &Config, epoch_id: i64, ver: i64) ->
     after_change(conn, cfg, &e, new)
 }
 
+/// Zones that came from an answer of Claude Code: a new version of the epoch's method (origin `zones`, `note` says whose),
+/// and a **pending** re-run record, so the usual «Пересчитать» can bring the results to it. Nothing is recomputed here and
+/// no profile file is written (the caller exports once per camera). Returns the new version, `None` when the zones are the same.
+pub fn zones_version(conn: &Connection, cfg: &Config, epoch_id: i64, zones: &str, note: &str) -> Result<Option<i64>, String> {
+    check_zones(zones)?;
+    let e = epoch(conn, epoch_id)?;
+    let ver = method::commit(conn, epoch_id, &e.method, Some(zones), "zones", note, &json!({}), cfg.ai.min_conf)?;
+    if ver == e.mver {
+        return Ok(None);
+    }
+    let steps = steps_of(&e.method, &e.method, true);
+    let ids: Vec<&str> = steps.iter().map(|s| s.id()).collect();
+    let before = snapshot(conn, e.id).map_err(e2s)?;
+    insert_run(conn, &e, "pending", &ids, &before, "зоны от Claude Code: запустите «Пересчитать»").map_err(e2s)?;
+    Ok(Some(ver))
+}
+
 // ---------------------------------------------------------------- the re-run job
 
 /// Steps a re-run of the epoch needs now (from the state of its results, not from history).
@@ -1235,25 +1252,97 @@ pub fn start_rerun(job: Arc<StageJob>, cfg: Config, db_path: PathBuf, epoch_id: 
         if cfg.resources.prevent_sleep {
             sys::keep_awake(true);
         }
-        let r = run_steps(&job, &cfg, &db_path, &e, &steps, cloud);
+        let r = run_one(&job, &cfg, &db_path, &e, &steps, run_id, cloud);
         sys::keep_awake(false);
-        let stopped = job.cancelled();
-        let mut state = if r.is_err() { "error" } else if stopped { "stopped" } else { "done" };
-        let mut note = r.as_ref().err().cloned().unwrap_or_default();
-        let fin = db::open(&db_path).map_err(e2s).and_then(|c| {
-            // Something the steps could not finish (the share or Ollama away): the run waits for «Пересчитать».
-            if state == "done" {
-                let rest: Vec<&str> = epoch(&c, e.id).and_then(|e2| plan_steps(&c, &cfg, &e2)).unwrap_or_default().into_iter().filter(|s| matches!(*s, "motion" | "detect" | "escalate")).collect();
-                if !rest.is_empty() {
-                    state = "pending";
-                    note = format!("не всё пересчитано: {} — см. сообщения задачи; запустите «Пересчитать» ещё раз", rest.iter().map(|s| step_ru(s)).collect::<Vec<_>>().join(", "));
-                }
-            }
-            finish_run(&c, run_id, e.id, state, &note).map_err(e2s)
-        });
-        job.end(r.and(fin));
+        job.end(r);
     });
     Ok(run_id)
+}
+
+/// One epoch's re-run inside a job: the steps, then the run record gets its state (done, stopped, error, or pending when
+/// something could not be finished and the epoch waits for «Пересчитать» again).
+fn run_one(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, e: &EpochInfo, steps: &[&str], run_id: i64, cloud: bool) -> Result<(), String> {
+    let r = run_steps(job, cfg, db_path, e, steps, cloud);
+    let stopped = job.cancelled();
+    let mut state = if r.is_err() { "error" } else if stopped { "stopped" } else { "done" };
+    let mut note = r.as_ref().err().cloned().unwrap_or_default();
+    let fin = db::open(db_path).map_err(e2s).and_then(|c| {
+        // Something the steps could not finish (the share or Ollama away): the run waits for «Пересчитать».
+        if state == "done" {
+            let rest: Vec<&str> = epoch(&c, e.id).and_then(|e2| plan_steps(&c, cfg, &e2)).unwrap_or_default().into_iter().filter(|s| matches!(*s, "motion" | "detect" | "escalate")).collect();
+            if !rest.is_empty() {
+                state = "pending";
+                note = format!("не всё пересчитано: {} — см. сообщения задачи; запустите «Пересчитать» ещё раз", rest.iter().map(|s| step_ru(s)).collect::<Vec<_>>().join(", "));
+            }
+        }
+        finish_run(&c, run_id, e.id, state, &note).map_err(e2s)
+    });
+    r.and(fin)
+}
+
+/// The re-run of several epochs one after another in ONE job (the batch of Claude's zones: «пересчитать сейчас»). Every epoch
+/// gets its own run record, as with a single re-run; an unfinished earlier run of the epoch is continued. Returns the run ids.
+/// Epochs that cannot be re-run (no role) are left out and named in the second value.
+pub fn start_rerun_queue(job: Arc<StageJob>, cfg: Config, db_path: PathBuf, epoch_ids: &[i64]) -> Result<(Vec<i64>, Vec<i64>), String> {
+    let conn = db::open(&db_path).map_err(e2s)?;
+    let mut plan: Vec<(EpochInfo, Vec<&'static str>, i64)> = Vec::new();
+    let mut left_out = Vec::new();
+    for id in epoch_ids {
+        let Ok(e) = epoch(&conn, *id) else {
+            left_out.push(*id);
+            continue;
+        };
+        let steps = plan_steps(&conn, &cfg, &e)?;
+        plan.push((e, steps, 0));
+    }
+    if plan.is_empty() {
+        return Err("нечего пересчитывать".into());
+    }
+    if plan.iter().any(|(_, s, _)| s.iter().any(|x| *x == "motion" || *x == "detect")) {
+        analysis::check_ready(&cfg)?;
+    }
+    job.begin("learn", cfg.resources.workers.clamp(1, 8), 0, Vec::new())?;
+    for (e, steps, run_id) in plan.iter_mut() {
+        let prev: Option<i64> = conn
+            .query_row("SELECT id FROM learn_runs WHERE epoch_id=?1 AND state IN ('pending','running','stopped','error') ORDER BY id DESC LIMIT 1", [e.id], |r| r.get(0))
+            .optional()
+            .map_err(e2s)?;
+        *run_id = match prev {
+            Some(id) => {
+                conn.execute("UPDATE learn_runs SET state='running', ver=?2, steps=?3, note='' WHERE id=?1", params![id, e.mver, json!(steps).to_string()]).map_err(e2s)?;
+                id
+            }
+            None => {
+                let before = snapshot(&conn, e.id).map_err(e2s)?;
+                insert_run(&conn, e, "running", steps, &before, "").map_err(e2s)?
+            }
+        };
+    }
+    let runs: Vec<i64> = plan.iter().map(|p| p.2).collect();
+    job.note(format!("пересчёт после ответов Claude Code: эпох {}", plan.len()));
+    std::thread::spawn(move || {
+        if cfg.resources.prevent_sleep {
+            sys::keep_awake(true);
+        }
+        let mut result = Ok(());
+        for (e, steps, run_id) in &plan {
+            if job.cancelled() {
+                // the epochs not reached stay «в ожидании» for the usual button
+                if let Ok(c) = db::open(&db_path) {
+                    let _ = finish_run(&c, *run_id, e.id, "stopped", "остановлено до начала");
+                }
+                continue;
+            }
+            job.note(format!("{} · версия методики {}: {}", e.label(), e.mver, steps.iter().map(|s| step_ru(s)).collect::<Vec<_>>().join(" → ")));
+            if let Err(x) = run_one(&job, &cfg, &db_path, e, steps, *run_id, false) {
+                result = Err(x);
+                break;
+            }
+        }
+        sys::keep_awake(false);
+        job.end(result);
+    });
+    Ok((runs, left_out))
 }
 
 fn run_steps(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, e: &EpochInfo, steps: &[&str], cloud: bool) -> Result<(), String> {

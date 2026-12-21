@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use std::path::Path;
 
 /// Current schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE cameras (
@@ -591,6 +591,37 @@ CREATE TABLE IF NOT EXISTS empty_approvals (
 CREATE INDEX IF NOT EXISTS empty_approvals_epoch ON empty_approvals(epoch_id, at);
 ";
 
+/// Applying Claude Code's answers in one batch (`applybatch.rs`): what a batch did (with the name of the copy made before it,
+/// the way back), and one row per proposal the user answered (accepted, changed, rejected, skipped): the statistics that
+/// will show whether Claude's confident answers deserve trust. Additive only.
+pub(crate) const SCHEMA_V17: &str = "
+CREATE TABLE IF NOT EXISTS apply_batches (
+  id INTEGER PRIMARY KEY,
+  at INTEGER NOT NULL,
+  backup TEXT NOT NULL,                   -- file name of the 'pre-apply' copy in the backups folder
+  state TEXT NOT NULL DEFAULT 'applied',  -- applied | rolled_back
+  summary TEXT NOT NULL,                  -- JSON: counters (merged, moved, zones, roles, kept, rejected, skipped, refused, errors)
+  items TEXT NOT NULL,                    -- JSON: what changed (epochs removed and moved, runs made): needed to take it back
+  stats_before TEXT NOT NULL,             -- JSON: epochs, zones, confirmed, roles before the batch
+  stats_after TEXT NOT NULL,
+  after_fp TEXT NOT NULL DEFAULT '',      -- fingerprint of the hand-made data right after the batch (has anything changed since?)
+  rolled_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS claude_decisions (
+  id INTEGER PRIMARY KEY,
+  at INTEGER NOT NULL,
+  batch_id INTEGER,
+  package TEXT NOT NULL,
+  kind TEXT NOT NULL,                     -- boundary | epoch
+  item INTEGER NOT NULL,                  -- the epoch id of the proposal
+  proposed TEXT NOT NULL,                 -- keep | merge | move | answer (role, name, zones)
+  outcome TEXT NOT NULL,                  -- accepted | changed | rejected | skipped
+  cause TEXT NOT NULL DEFAULT '',
+  confidence REAL
+);
+CREATE INDEX IF NOT EXISTS claude_decisions_item ON claude_decisions(package, kind, item, id);
+";
+
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -660,6 +691,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         }
         if v < 16 {
             conn.execute_batch(SCHEMA_V16)?;
+        }
+        if v < 17 {
+            conn.execute_batch(SCHEMA_V17)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
     })();

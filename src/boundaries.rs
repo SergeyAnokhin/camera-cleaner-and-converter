@@ -708,16 +708,16 @@ pub fn parse_result(v: &Value, sent: &Sent) -> (Parsed, Vec<String>) {
     (out, errs)
 }
 
-fn sent_of(dir: &Path) -> Sent {
+pub(crate) fn sent_of(dir: &Path) -> Sent {
     read_json(&dir.join("input.json")).map(|v| sent_from_input(&v)).unwrap_or_default()
 }
 
-fn decisions(dir: &Path) -> Value {
+pub(crate) fn decisions(dir: &Path) -> Value {
     read_json(&dir.join("decisions.json")).filter(Value::is_object).unwrap_or_else(|| json!({}))
 }
 
 /// Camera labels of a package -> camera ids.
-fn cams_of(dir: &Path) -> HashMap<String, i64> {
+pub(crate) fn cams_of(dir: &Path) -> HashMap<String, i64> {
     read_json(&dir.join("meta.json")).and_then(|m| m["cams"].as_object().map(|o| o.iter().filter_map(|(k, v)| v.as_i64().map(|i| (k.clone(), i))).collect())).unwrap_or_default()
 }
 
@@ -840,6 +840,10 @@ pub fn feed(conn: &Connection, cfg: &Config) -> Vec<(i64, &'static str, String)>
         let Some(id) = p["id"].as_str() else { continue };
         let Ok(dir) = dir_of(cfg, id) else { continue };
         for d in decisions(&dir).as_object().into_iter().flat_map(|o| o.values()) {
+            // a decision made inside a batch of answers is one line of the batch (`applybatch::feed`), not one per boundary
+            if d.get("batch").is_some() {
+                continue;
+            }
             let (Some(at), Some(cid), Some(day)) = (d["at"].as_i64(), d["camera_id"].as_i64(), d["day"].as_i64()) else { continue };
             let name: String = conn.query_row("SELECT name FROM cameras WHERE id=?1", [cid], |r| r.get(0)).unwrap_or_else(|_| "камера".into());
             let what = match (d["state"].as_str(), d["action"].as_str()) {

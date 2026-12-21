@@ -465,7 +465,7 @@ pub(crate) fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
-fn sent_ids(dir: &Path) -> HashSet<i64> {
+pub(crate) fn sent_ids(dir: &Path) -> HashSet<i64> {
     read_json(&dir.join("input.json")).and_then(|v| v["epochs"].as_array().map(|a| a.iter().filter_map(|e| e["id"].as_i64()).collect())).unwrap_or_default()
 }
 

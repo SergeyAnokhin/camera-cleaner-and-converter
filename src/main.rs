@@ -7,6 +7,8 @@ mod ailog;
 mod ailog_api;
 mod alarm;
 mod analysis;
+mod applybatch;
+mod applybatch_api;
 mod backup;
 mod backup_api;
 mod blocks;

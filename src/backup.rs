@@ -26,6 +26,7 @@ const AUTO_EVERY_SECS: i64 = 6 * 3600;
 /// How many copies of each automatic kind are kept; manual copies are never removed.
 const KEEP_AUTO: usize = 30;
 const KEEP_PRE_RESTORE: usize = 10;
+const KEEP_PRE_APPLY: usize = 10;
 
 fn e2s(e: rusqlite::Error) -> String {
     e.to_string()
@@ -136,6 +137,26 @@ pub fn build(conn: &Connection, cfg: &Config) -> Result<Value, String> {
     Ok(body)
 }
 
+/// Fingerprint of the epochs of every camera (boundaries, roles, names, zones, methods, removed boundaries): "did anybody touch
+/// the epochs since", without the verdicts and decisions that keep growing while the user works.
+pub fn epochs_fingerprint(conn: &Connection, cfg: &Config) -> Result<String, String> {
+    let body = build(conn, cfg)?;
+    let mut cams = body["cameras"].clone();
+    for c in cams.as_array_mut().into_iter().flatten() {
+        for e in c["epochs"].as_array_mut().into_iter().flatten() {
+            // `updated` moves on every save; the content is what matters
+            if let Some(o) = e.as_object_mut() {
+                o.remove("updated");
+                // a score read back from a copy can differ from the stored one in the last bit (JSON floats): round it
+                if let Some(s) = o.get("score").and_then(Value::as_f64) {
+                    o.insert("score".into(), json!((s * 1e9).round() / 1e9));
+                }
+            }
+        }
+    }
+    Ok(fingerprint(&cams))
+}
+
 /// Fingerprint of the content (not of the time it was made): "has anything changed since the last copy".
 fn fingerprint(body: &Value) -> String {
     db::fnv_hex(&[body.to_string().as_bytes()])
@@ -185,7 +206,7 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Makes a copy now. `kind`: `manual` (kept for good), `auto`, `pre-restore` (rotated).
+/// Makes a copy now. `kind`: `manual` (kept for good), `auto`, `pre-restore`, `pre-apply` (before a batch of Claude's answers; rotated).
 pub fn write(conn: &Connection, cfg: &Config, kind: &str) -> Result<(PathBuf, Value), String> {
     write_to(conn, cfg, kind, &dir(cfg))
 }
@@ -216,6 +237,7 @@ fn rotate(folder: &Path, kind: &str) {
     let keep = match kind {
         "auto" => KEEP_AUTO,
         "pre-restore" => KEEP_PRE_RESTORE,
+        "pre-apply" => KEEP_PRE_APPLY,
         _ => return,
     };
     let prefix = format!("camclean-{kind}-");

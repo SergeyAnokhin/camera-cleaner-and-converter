@@ -2,7 +2,7 @@
 // camclean web UI: backup of everything typed in by hand (card at the bottom of ⚙️ Настройки).
 // Loaded before app.js; app.js calls bkLoad() from the settings page. Logic and format: src/backup.rs.
 
-const BK_KIND = { manual: "✋ вручную", auto: "🔄 авто", "pre-restore": "🛟 перед восстановлением" };
+const BK_KIND = { manual: "✋ вручную", auto: "🔄 авто", "pre-restore": "🛟 перед восстановлением", "pre-apply": "📦 перед пачкой ответов Claude" };
 
 async function bkLoad() {
   const box = $("#bkset");

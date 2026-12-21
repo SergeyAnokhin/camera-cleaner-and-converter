@@ -610,3 +610,36 @@ body.ze-open { overflow: hidden; }
 .es-fig figcaption button { border: 0; background: transparent; cursor: pointer; font-size: 1rem; color: var(--bad); padding: 2px 6px; }
 .es-fig.off { opacity: .35; border-style: dashed; }
 .es-fig.off img { filter: grayscale(1); }
+
+/* "Разобрать ответы Claude" (#/bridge/answers) */
+.an-cam { margin: 14px 0 22px; }
+.an-cam h3 { margin: 0 0 8px; }
+.an-kpis { grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr)); }
+.an-bar { flex-wrap: wrap; }
+.an-card { background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--line); border-radius: 10px; margin: 8px 0; }
+.an-card.yes { border-left-color: var(--ok); }
+.an-card.no { border-left-color: var(--bad); }
+.an-card:not(.seen):not(.done) { border-left-color: var(--warn); }
+.an-card.done { opacity: .75; }
+.an-card > summary { cursor: pointer; padding: 10px 12px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; list-style: none; }
+.an-card > summary::-webkit-details-marker { display: none; }
+.an-card > summary::before { content: "▸"; color: var(--muted); }
+.an-card[open] > summary::before { content: "▾"; }
+.an-h { flex: 1 1 14rem; min-width: 0; font-weight: 600; }
+.an-conf { color: var(--muted); font-variant-numeric: tabular-nums; }
+.an-mk { display: flex; gap: 6px; }
+.an-mk button { min-width: 2.4rem; padding: 4px 10px; }
+.an-mk button.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+.an-body { padding: 4px 14px 12px; border-top: 1px solid var(--line); }
+.an-pics { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: 10px; margin: 10px 0; }
+.an-pics figure { margin: 0; min-width: 0; }
+.an-pics img { width: 100%; border-radius: 8px; display: block; background: #000; }
+.an-pics figcaption { color: var(--muted); font-size: .85rem; padding-top: 3px; }
+.an-frame { position: relative; max-width: 34rem; margin: 10px 0; background: #000; border-radius: 8px; overflow: hidden; line-height: 0; }
+.an-frame img { width: 100%; display: block; }
+.an-facts p { margin: .35rem 0; }
+.an-note { background: var(--panel2); border-radius: 8px; padding: 6px 10px; }
+.an-dot { display: inline-block; width: .8rem; height: .8rem; border-radius: 3px; vertical-align: -1px; margin-left: 6px; }
+.an-result h4 { margin: 0 0 6px; }
+.an-last { margin-top: 6px; }
+@media (max-width: 900px) { .an-kpis { grid-template-columns: repeat(2, 1fr); } .an-body { padding: 4px 8px 10px; } }

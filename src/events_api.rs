@@ -89,6 +89,7 @@ pub fn collect(conn: &Connection, cfg: &crate::config::Config, limit: usize) -> 
         }
     }
     out.extend(crate::boundaries::feed(conn, cfg));
+    out.extend(crate::applybatch::events(conn));
     out.sort_by_key(|e| std::cmp::Reverse(e.0));
     out.truncate(limit);
     Ok(out)

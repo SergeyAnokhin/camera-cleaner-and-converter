@@ -233,13 +233,15 @@ function brBoundCandHtml(c) {
     <div class="toolbar"><button class="primary" data-br="bmake" ${(n || roomsSel) && n <= 60 ? "" : "disabled"}>📤 Подготовить пакет границ</button></div>`;
 }
 
-async function pBridge() {
+async function pBridge(arg) {
+  if (arg === "answers") return pAnswers();
   await ensureRoles();
   BR.open = null; BR.sel = new Set(); BR.roleless = false; BR.bsel = new Set();
   view.innerHTML = `
     <h2>🤝 Claude Code</h2>
     <p class="sub">Приложение готовит пакет с заданием и кадрами, <b>отдельный чат Claude Code</b> его разбирает, а ответ возвращается сюда на ваше подтверждение.</p>
     <div class="br-flow"><span>📤 Пакет</span><i>→</i><span>🟣 Claude Code</span><i>→</i><span>📥 Ответ в файле</span><i>→</i><span>✅ Вы подтверждаете</span></div>
+    <div id="branswers"></div>
     <h3>1. Что отправить</h3>
     <div class="card"><h4>🗺️ Роли и зоны для эпох</h4><div id="brcand"><p class="muted">Читаю список эпох…</p></div></div>
     <div class="card"><h4>📐 Границы эпох: оставить, склеить или сдвинуть</h4>
@@ -250,6 +252,10 @@ async function pBridge() {
     <div class="card"><h4>🦊 Спорные клипы</h4><p class="muted">Клипы, где нужен взгляд человека или Claude, собраны на отдельном экране: <a href="#/review">🔎 На проверку ИИ</a>.</p></div>
     <h3>2. Пакеты и ответы</h3>
     <div id="brlist"><p class="muted">Загрузка…</p></div>`;
+  api("/api/claude/feed").then((f) => {
+    const n = f.cards.length, el = $("#branswers");
+    if (el) el.innerHTML = n || f.need.length ? `<div class="hint ok">📥 <b>Ответов Claude на разбор: ${n}</b>${f.need.length ? ` · просьба о кадрах: ${f.need.length}` : ""}. <a class="btn primary" href="#/bridge/answers">Разобрать ответы Claude →</a></div>` : "";
+  }).catch(() => {});
   BR.cand = await api(brCandUrl());
   // pre-ticked: epochs with the evidence first (they give the best answers), then the rest, up to the normal size of a package
   const okc = BR.cand.epochs.filter((e) => !e.excluded && !e.no_role && e.needs !== "recheck");

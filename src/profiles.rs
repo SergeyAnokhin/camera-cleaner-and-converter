@@ -620,6 +620,59 @@ pub fn merge_into_previous(conn: &Connection, epoch_id: i64) -> Result<i64, Stri
     Ok(camera_id)
 }
 
+/// What a merge keeps. The previous epoch survives with its own id, role, name, note, zones, method and confirmation (the
+/// boundary that stays is the one that was there). What it has not got, the removed epoch gives: a role, a name, a note
+/// or zones the survivor lacks are copied over, and a ban on the cloud of either epoch stays. When both have a value and
+/// they differ, the survivor's wins and the removed one's is named in the result (`lost`), so nothing is lost silently.
+/// Returns (camera id, survivor id, what was taken over, what was dropped).
+pub fn merge_keep(conn: &Connection, epoch_id: i64) -> Result<(i64, i64, Vec<&'static str>, Vec<&'static str>), String> {
+    type Row = (i64, i64, String, String, String, String, String, i64);
+    let read = |id: i64| -> Result<Row, String> {
+        conn.query_row("SELECT camera_id,start_day,role,name,note,zones,origin,no_cloud FROM epochs WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
+            .map_err(|_| "эпоха не найдена".to_string())
+    };
+    let x = read(epoch_id)?;
+    if x.6 == "first" {
+        return Err("У первой эпохи нет границы с предыдущей".into());
+    }
+    let prev: i64 = conn
+        .query_row("SELECT id FROM epochs WHERE camera_id=?1 AND start_day<?2 ORDER BY start_day DESC LIMIT 1", params![x.0, x.1], |r| r.get(0))
+        .map_err(|_| "у границы нет предыдущей эпохи".to_string())?;
+    let p = read(prev)?;
+    let (mut took, mut lost) = (Vec::new(), Vec::new());
+    let db_err = |e: rusqlite::Error| e.to_string();
+    let now = db::now();
+    let same = |a: &str, b: &str| a.trim() == b.trim();
+    if p.2.is_empty() && !x.2.is_empty() {
+        conn.execute("UPDATE epochs SET role=?2, updated=?3 WHERE id=?1", params![prev, x.2, now]).map_err(db_err)?;
+        took.push("роль");
+    } else if !x.2.is_empty() && !same(&p.2, &x.2) {
+        lost.push("роль");
+    }
+    if p.3.is_empty() && !x.3.is_empty() {
+        conn.execute("UPDATE epochs SET name=?2, updated=?3 WHERE id=?1", params![prev, x.3, now]).map_err(db_err)?;
+        took.push("название");
+    } else if !x.3.is_empty() && !same(&p.3, &x.3) {
+        lost.push("название");
+    }
+    if p.4.is_empty() && !x.4.is_empty() {
+        conn.execute("UPDATE epochs SET note=?2, updated=?3 WHERE id=?1", params![prev, x.4, now]).map_err(db_err)?;
+        took.push("заметка");
+    }
+    let (pz, xz) = (p.5 == "[]" || p.5.is_empty(), x.5 == "[]" || x.5.is_empty());
+    if pz && !xz {
+        conn.execute("UPDATE epochs SET zones=?2, inherited=0, updated=?3 WHERE id=?1", params![prev, x.5, now]).map_err(db_err)?;
+        took.push("зоны");
+    } else if !pz && !xz && serde_json::from_str::<Value>(&p.5).ok() != serde_json::from_str::<Value>(&x.5).ok() {
+        lost.push("зоны");
+    }
+    if x.7 != 0 {
+        conn.execute("UPDATE epochs SET no_cloud=1, updated=?2 WHERE id=?1", params![prev, now]).map_err(db_err)?;
+    }
+    let cam = merge_into_previous(conn, epoch_id)?;
+    Ok((cam, prev, took, lost))
+}
+
 /// Adds a boundary on `day` (a manual one, confirmed); the new epoch continues the previous one:
 /// name, role, zones and settings are copied (zones are marked "to be checked").
 pub fn split(conn: &Connection, camera_id: i64, day: i64) -> Result<i64, String> {
