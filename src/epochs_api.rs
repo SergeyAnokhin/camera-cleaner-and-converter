@@ -15,6 +15,7 @@ pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/api/epochs", get(overview))
         .route("/api/epochs/todo", get(todo))
+        .route("/api/epochs/worklist", get(worklist))
         .route("/api/epochs/job", get(job_state))
         .route("/api/epochs/start", post(start))
         .route("/api/epochs/stop", post(stop))
@@ -27,6 +28,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/epoch/{id}", get(detail).post(update))
         .route("/api/epoch/{id}/zones", get(zones_of))
         .route("/api/epoch/{id}/confirm", post(confirm))
+        .route("/api/epoch/{id}/zones_checked", post(zones_checked))
         .route("/api/epoch/{id}/move", post(move_start))
         .route("/api/epoch/{id}/merge", post(merge))
         .route("/api/frame/{camera_id}/{day}", get(frame))
@@ -109,6 +111,12 @@ async fn todo(State(app): State<Shared>) -> ApiResult {
         Ok(json!({ "epochs": out }))
     })
     .await?;
+    Ok(Json(data))
+}
+
+/// Every epoch with its length, clips, volume, zones state and importance: "where is it worth drawing zones exactly".
+async fn worklist(State(app): State<Shared>) -> ApiResult {
+    let data = with_db(&app, |conn| profiles::worklist(conn)).await?;
     Ok(Json(data))
 }
 
@@ -257,6 +265,19 @@ async fn confirm(State(app): State<Shared>, Path(id): Path<i64>) -> ApiResult {
     let app2 = app.clone();
     let res = with_db(&app, move |conn| {
         Ok(match profiles::confirm(conn, id) {
+            Ok(cam) => json!({ "ok": true, "export": export_after(&app2, conn, cam) }),
+            Err(e) => json!({ "ok": false, "error": e }),
+        })
+    })
+    .await?;
+    result(res)
+}
+
+/// "The zones fit": copied zones become the user's own (nothing left to check).
+async fn zones_checked(State(app): State<Shared>, Path(id): Path<i64>) -> ApiResult {
+    let app2 = app.clone();
+    let res = with_db(&app, move |conn| {
+        Ok(match profiles::zones_checked(conn, id) {
             Ok(cam) => json!({ "ok": true, "export": export_after(&app2, conn, cam) }),
             Err(e) => json!({ "ok": false, "error": e }),
         })

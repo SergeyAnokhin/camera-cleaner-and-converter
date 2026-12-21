@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use std::path::Path;
 
 /// Current schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE cameras (
@@ -490,6 +490,14 @@ const SCHEMA_V12: &str = "
 DELETE FROM motion WHERE state=2 AND err LIKE '%Invalid data found%';
 ";
 
+/// An epoch started inside an older one (a suggested boundary, a split) takes over the older one's name, role,
+/// zones and settings, so a recalculation of the boundaries does not throw the user's work away.
+/// `inherited = 1` marks content that was only copied and not yet looked at on this epoch's own frames
+/// (the screens ask to check the zones; a re-suggestion may still replace such an unconfirmed epoch).
+const SCHEMA_V13: &str = "
+ALTER TABLE epochs ADD COLUMN inherited INTEGER NOT NULL DEFAULT 0;
+";
+
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -547,6 +555,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         }
         if v < 12 {
             conn.execute_batch(SCHEMA_V12)?;
+        }
+        if v < 13 {
+            conn.execute_batch(SCHEMA_V13)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
     })();

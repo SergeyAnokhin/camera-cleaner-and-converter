@@ -105,8 +105,8 @@ pub fn watch(job: Arc<StageJob>, db_path: PathBuf, mut spec: RunSpec) {
             let due = last_write.is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
             if st != last_state || (snap.running && due) || !snap.running {
                 spec.state = st.into();
-                spec.done = snap.done;
-                spec.todo = snap.todo;
+                spec.done = snap.done + snap.before;
+                spec.todo = snap.todo + snap.before;
                 spec.step = snap.step.clone();
                 spec.error = snap.error.clone();
                 spec.updated = db::now();

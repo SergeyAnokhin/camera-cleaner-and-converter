@@ -5,9 +5,11 @@
 // Loaded after m2.js; uses api, esc, int, nf, pct, fdur, fclk, toast, $, KIND_LABEL, SJOB (m2.js / app.js).
 
 const LV_MODE_KEY = "camclean.live";
+const LV_W = 480, LV_H = 270;      // logical size of the monitor drawing
 const LV_CLS = { quiet: ["✅", "тихо"], motion: ["🏃", "движение"], person: ["🟠", "людей"], animal: ["🟡", "зверей"], bird: ["⚪", "птиц"], unsure: ["❓", "спорных"], error: ["⚠️", "ошибок"] };
 const LV_KIND = { profile: "🎚️ ПРОФИЛЬ ЭПОХИ", motion: "🏃 ДВИЖЕНИЕ", detect: "🎯 ЛЮДИ И ЗВЕРИ" };
-const LV_COLOR = { quiet: "#5dcaa5", motion: "#ef9f27", person: "#f0997b", animal: "#e8c13a", bird: "#a8b4c0", unsure: "#c58bf0", error: "#ee7373", info: "#7fb2ff" };
+// motion is hot magenta on purpose: orange is the colour of the «only noise» zones
+const LV_COLOR = { quiet: "#5dcaa5", motion: "#ff3d9a", person: "#f0997b", animal: "#e8c13a", bird: "#a8b4c0", unsure: "#c58bf0", error: "#ee7373", info: "#7fb2ff" };
 const LV_NAME = { person: "человек", cat: "кошка", dog: "собака", bird: "птица" };
 const PLAN_RU = { profile: "🎚️ Профиль эпох", motion: "🏃 Движение", detect: "🎯 Люди и звери", chain: "🔗 Всё по порядку" };
 let LV = null;
@@ -53,18 +55,22 @@ function lvSkeleton() {
       <button id="lv-pause" data-m2="m2pause" data-on="1">⏸ Пауза</button><button id="lv-stop" data-m2="m2stop" title="Обрывает текущие клипы; они будут взяты заново при продолжении">⏹ Остановить сразу</button></div>
     <div id="lv-steps" class="lv-steps"></div>
     <div class="lv-grid">
-      <div class="lv-left"><div class="lv-screen"><canvas id="lv-cv" width="480" height="270"></canvas>
+      <div class="lv-left"><div class="lv-screen"><canvas id="lv-cv" width="960" height="540"></canvas>
         <div class="lv-hud" id="lv-hud"></div><div class="lv-stamp" id="lv-stamp"></div><div class="lv-off" id="lv-off">показ выключен — только цифры</div></div>
         <div class="lv-leg" id="lv-leg"></div>
-        <div class="lv-strip" id="lv-strip"></div></div>
+        <div class="lv-strip" id="lv-strip"></div>
+        <div class="lv-ticker mono" id="lv-ticker"><div class="muted">Лента появится после первых клипов…</div></div></div>
       <div class="lv-side">
-        <div class="lv-ring-wrap"><svg viewBox="0 0 120 120" class="lv-ring"><circle cx="60" cy="60" r="50" class="lv-ring-bg"/><circle cx="60" cy="60" r="50" class="lv-ring-fg" id="lv-ringfg" stroke-dasharray="0 314"/></svg>
-          <div class="lv-ring-t"><b id="lv-pct">0%</b><small id="lv-cnt">0 из 0</small></div></div>
-        <div class="lv-stats" id="lv-stats"></div>
+        <div class="lv-top">
+          <div class="lv-ring-wrap"><svg viewBox="0 0 120 120" class="lv-ring"><circle cx="60" cy="60" r="50" class="lv-ring-bg"/><circle cx="60" cy="60" r="50" class="lv-ring-fg" id="lv-ringfg" stroke-dasharray="0 314"/></svg>
+            <div class="lv-ring-t"><b id="lv-pct">0%</b><small id="lv-cnt">0 из 0</small></div></div>
+          <div class="lv-stats" id="lv-stats"></div></div>
+        <div class="lv-notes" id="lv-notes"></div>
+        <div class="lv-zoom" id="lv-zoom"><div class="lv-zh"><b>🔬 ЗУМ ×5 · БЫЛО ⇄ СТАЛО</b><span id="lv-zst">жду движение…</span></div>
+          <div class="lv-zscreen"><canvas id="lv-zcv" width="640" height="360"></canvas><div class="lv-zlab" id="lv-zlab"></div><div class="lv-zempty" id="lv-zempty">нет движения в последнем кадре: увеличивать нечего</div><div class="lv-zinfo" id="lv-zinfo"></div></div></div>
         <svg viewBox="0 0 200 36" class="lv-spark" id="lv-spark" preserveAspectRatio="none"></svg>
+        <div class="lv-counters" id="lv-counters"></div>
       </div></div>
-    <div class="lv-counters" id="lv-counters"></div>
-    <div class="lv-ticker mono" id="lv-ticker"><div class="muted">Лента появится после первых клипов…</div></div>
     <div id="lv-units"></div></div>`;
 }
 
@@ -82,6 +88,8 @@ function liveRender(box, j) {
     lvModeUi();
     if (typeof zeToggleUi === "function") { zeToggleUi(); zeLegend(); }
     lvPoll(LV);
+    lvZoomDraw(LV);
+    lvZoomLoop(LV);
   }
   lvUpdate(j);
 }
@@ -100,10 +108,11 @@ function lvUpdate(j) {
   const pb = el("lv-pause"); pb.dataset.on = j.paused ? "0" : "1"; pb.textContent = j.paused ? "▶️ Продолжить" : "⏸ Пауза"; pb.disabled = !!j.stopping;
   el("lv-stop").disabled = !!j.stopping; el("lv-stop").textContent = j.stopping ? "Останавливаю…" : "⏹ Остановить сразу";
   // ring
-  const p = j.todo ? Math.min(1, j.done / j.todo) : 0;
+  const p = jTodo(j) ? Math.min(1, jDone(j) / jTodo(j)) : 0;
   el("lv-ringfg").setAttribute("stroke-dasharray", `${(p * 314).toFixed(1)} 314`);
   el("lv-pct").textContent = `${Math.floor(p * 100)}%`;
-  el("lv-cnt").textContent = `${int(j.done)} из ${int(j.todo)}`;
+  el("lv-cnt").textContent = `${int(jDone(j))} из ${int(jTodo(j))}`;
+  el("lv-cnt").title = jBeforeNote(j);
   // numbers
   const s = jobSpeed(j);
   let total = j.eta_secs;
@@ -118,14 +127,15 @@ function lvUpdate(j) {
     cell(j.paused || j.eta_secs == null ? "—" : lvClock(j.eta_secs), ch ? "шаг закончится" : "закончит"),
     ch ? cell(j.paused || total == null ? "—" : "≈ " + fdur(total), "до конца всех шагов") : cell(s.perMin == null ? "…" : nf(s.perMin, s.perMin < 10 ? 1 : 0) + "/мин", "скорость за 10 мин"),
     cell(fdur(j.active_secs || 0), "работает (без пауз)"),
-  ].join("") + (ch ? `<div class="lv-wide muted">скорость за 10 мин: <b>${s.perMin == null ? "…" : nf(s.perMin, 1) + "/мин"}</b> · потоков ${j.workers}</div>` : `<div class="lv-wide muted">потоков ${j.workers}${j.failed ? ` · не читаются: ${int(j.failed)}` : ""}</div>`);
+  ].join("");
+  el("lv-notes").innerHTML = (ch ? `<div class="lv-wide muted">скорость за 10 мин: <b>${s.perMin == null ? "…" : nf(s.perMin, 1) + "/мин"}</b> · потоков ${j.workers}</div>` : `<div class="lv-wide muted">потоков ${j.workers}${j.failed ? ` · не читаются: ${int(j.failed)}` : ""}</div>`) + (j.before ? `<div class="lv-wide muted">✅ раньше уже сделано: <b>${int(j.before)}</b> (не пересчитывается) · в этом запуске: <b>${int(j.done)}</b> из ${int(j.todo)}</div>` : "");
   // little chart
   const h = j.speed_hist || [], mx = Math.max(1, ...h);
   el("lv-spark").innerHTML = h.length < 2 ? "" : `<polyline points="${h.map((v, i) => `${((i / (h.length - 1)) * 198 + 1).toFixed(1)},${(34 - (v / mx) * 30).toFixed(1)}`).join(" ")}" fill="none" stroke="var(--lv-accent)" stroke-width="1.6" vector-effect="non-scaling-stroke"/>`;
   // steps of the chain
   el("lv-steps").innerHTML = ch ? steps.map((name, i) => {
     const n = i + 1, cur = n === Number(ch[1]), done = n < Number(ch[1]);
-    return `<span class="lv-step ${done ? "done" : cur ? "cur" : ""}">${done ? "✅" : cur ? "⏳" : "▫️"} ${n}. ${esc(name)}${cur && j.todo ? ` ${Math.floor(p * 100)}%` : ""}</span>`;
+    return `<span class="lv-step ${done ? "done" : cur ? "cur" : ""}">${done ? "✅" : cur ? "⏳" : "▫️"} ${n}. ${esc(name)}${cur && jTodo(j) ? ` ${Math.floor(p * 100)}%` : ""}</span>`;
   }).join('<span class="lv-sa">→</span>') : "";
   // per-epoch bars (cheap: a small table, nothing animated lives in it)
   el("lv-units").innerHTML = (j.share_waiting ? `<div class="hint warn">⏳ Шара не отвечает: жду её возвращения (потоков в ожидании: ${j.share_waiting}). Ничего не потеряно.</div>` : "") +
@@ -196,16 +206,95 @@ function lvDecode(sh) {
   cv.getContext("2d").putImageData(new ImageData(rgba, sh.w, sh.h), 0, 0);
   sh.cv = cv; sh.mapA = sh.map ? lvB64(sh.map) : null; sh.maskA = sh.mask ? lvB64(sh.mask) : null;
   sh.img = sh.map = sh.mask = "";
+  if (sh.zoom) lvZoomPrep(sh.zoom);
+}
+
+// ---------- the zoom window: the place that changed most, "was" / "became" flipping every half second ----------
+const LV_ZOOM_MS = 500;
+
+function lvZoomPrep(z) {
+  const w = z.pw, h = z.ph, n = w * h, A = lvB64(z.a), B = lvB64(z.b);
+  const mk = (raw) => {
+    const c = document.createElement("canvas"); c.width = w; c.height = h;
+    const rgba = new Uint8ClampedArray(n * 4);
+    for (let i = 0; i < n; i++) { rgba[i * 4] = raw[i * 3]; rgba[i * 4 + 1] = raw[i * 3 + 1]; rgba[i * 4 + 2] = raw[i * 3 + 2]; rgba[i * 4 + 3] = 255; }
+    c.getContext("2d").putImageData(new ImageData(rgba, w, h), 0, 0);
+    return c;
+  };
+  z.cvA = mk(A); z.cvB = mk(B);
+  // What really differs: judged per block (a sharp picture has grain, single pixels lie), so the same code
+  // serves the small piece (1 px blocks) and the sharp one cut from the video (5 px blocks).
+  const bs = Math.max(1, Math.round(w / 64)), bw = Math.ceil(w / bs), bh = Math.ceil(h / bs), thr = bs > 1 ? 14 : 20;
+  const mkTint = (col) => { const c = document.createElement("canvas"); c.width = w; c.height = h; const g = c.getContext("2d"); g.fillStyle = col; return [c, g]; };
+  const [tA, gA] = mkTint("rgba(79,216,255,.22)"), [tB, gB] = mkTint("rgba(255,61,154,.34)");
+  let blocks = 0, x0 = bw, y0 = bh, x1 = -1, y1 = -1;
+  for (let by = 0; by < bh; by++) for (let bx = 0; bx < bw; bx++) {
+    let s = 0, c = 0;
+    for (let y = by * bs; y < Math.min(h, by * bs + bs); y++) for (let x = bx * bs; x < Math.min(w, bx * bs + bs); x++) {
+      const i = (y * w + x) * 3;
+      s += Math.abs(A[i] - B[i]) + Math.abs(A[i + 1] - B[i + 1]) + Math.abs(A[i + 2] - B[i + 2]); c += 3;
+    }
+    if (s / c > thr) {
+      blocks++;
+      gA.fillRect(bx * bs, by * bs, bs, bs); gB.fillRect(bx * bs, by * bs, bs, bs);
+      if (bx < x0) x0 = bx; if (bx > x1) x1 = bx; if (by < y0) y0 = by; if (by > y1) y1 = by;
+    }
+  }
+  z.tintA = tA; z.tintB = tB; z.changed = blocks * bs * bs; z.share = blocks / (bw * bh);
+  z.box = blocks ? [x0 * bs, y0 * bs, Math.min(w, (x1 + 1) * bs), Math.min(h, (y1 + 1) * bs)] : null;
+  z.a = z.b = "";
+}
+
+// One frame of the window. `L.zphase`: 0 = was, 1 = became. Drawn at 5x with hard pixels, overlay in crisp lines.
+function lvZoomDraw(L) {
+  const cv = document.getElementById("lv-zcv"); if (!cv) return;
+  const z = L.zoom, empty = document.getElementById("lv-zempty"), lab = document.getElementById("lv-zlab"), info = document.getElementById("lv-zinfo"), st = document.getElementById("lv-zst");
+  const g = cv.getContext("2d"), W = cv.width, H = cv.height;
+  if (!z || !z.cvA) {
+    g.fillStyle = "#05080b"; g.fillRect(0, 0, W, H);
+    empty.style.display = "flex"; lab.style.display = "none"; info.innerHTML = ""; st.textContent = L.cur ? "тихо" : "жду движение…";
+    return;
+  }
+  empty.style.display = "none"; lab.style.display = "";
+  const now = L.zphase === 1, k = W / z.pw;
+  g.imageSmoothingEnabled = false;
+  g.drawImage(now ? z.cvB : z.cvA, 0, 0, W, H);
+  // the changed pixels, softly tinted: «was» cold blue, «became» hot magenta (the picture stays readable underneath)
+  g.drawImage(now ? z.tintB : z.tintA, 0, 0, W, H);
+  if (z.box) {
+    const [a, b, c, d] = z.box, p = 2, x = a * k - p, y = b * k - p, w = (c - a) * k + 2 * p, h = (d - b) * k + 2 * p, s = Math.min(18, w / 3, h / 3);
+    g.strokeStyle = now ? "#ff3d9a" : "#4fd8ff"; g.lineWidth = 3; g.setLineDash([]);
+    g.beginPath();
+    g.moveTo(x, y + s); g.lineTo(x, y); g.lineTo(x + s, y); g.moveTo(x + w - s, y); g.lineTo(x + w, y); g.lineTo(x + w, y + s);
+    g.moveTo(x, y + h - s); g.lineTo(x, y + h); g.lineTo(x + s, y + h); g.moveTo(x + w - s, y + h); g.lineTo(x + w, y + h); g.lineTo(x + w, y + h - s);
+    g.stroke();
+  }
+  lab.textContent = now ? "СТАЛО ▶" : "◀ БЫЛО";
+  lab.style.setProperty("--c", now ? "#ff3d9a" : "#4fd8ff");
+  info.innerHTML = `<span>Δ ${int(z.changed)} пикс. · ${nf(z.share * 100, 0)} % куска</span><span>x${Math.round(z.x * 320)} y${Math.round(z.y * 180)}</span>`;
+  const sh = L.cur; st.textContent = sh ? `${sh.camera} · ${sh.ts ? ftime(sh.ts) : ""}` : "";
+}
+
+function lvZoomLoop(me) {
+  clearTimeout(me.ztimer);
+  if (LV !== me || !document.getElementById("lv-zcv")) return;
+  if (me.zoom && !document.hidden) {
+    me.zphase = me.zphase ? 0 : 1;
+    lvZoomDraw(me);
+    const box = document.getElementById("lv-zoom");
+    if (box && !me.reduced) { box.classList.remove("glitch"); void box.offsetWidth; box.classList.add("glitch"); }
+  }
+  me.ztimer = setTimeout(() => lvZoomLoop(me), LV_ZOOM_MS);
 }
 
 function lvStrip() {
   const el = document.getElementById("lv-strip"); if (!el || !LV) return;
   el.innerHTML = "";
   LV.shots.forEach((sh, i) => {
-    const c = document.createElement("canvas"); c.width = 96; c.height = 54; c.className = "lv-th";
+    const c = document.createElement("canvas"); c.width = 160; c.height = 90; c.className = "lv-th";
     c.style.setProperty("--c", LV_COLOR[sh.cls] || LV_COLOR.info);
     c.title = `${sh.camera} · ${sh.note}`; c.dataset.lvshot = i;
-    c.getContext("2d").drawImage(sh.cv, 0, 0, 96, 54);
+    c.getContext("2d").drawImage(sh.cv, 0, 0, 160, 90);
     el.append(c);
   });
 }
@@ -213,6 +302,7 @@ function lvStrip() {
 function lvShow(sh) {
   const L = LV; if (!L || !sh) return;
   L.prev = L.cur; L.cur = sh; sh.t0 = performance.now();
+  L.zoom = sh.zoom || null; L.zphase = 0; lvZoomDraw(L);
   if (typeof zeEnsure === "function") { zeEnsure(sh.epoch_id); zeLegend(); }
   const hud = document.getElementById("lv-hud"), stamp = document.getElementById("lv-stamp");
   if (hud) hud.innerHTML = `<b>${LV_KIND[sh.kind] || sh.kind}</b><br>${esc(sh.camera)} · ${esc(sh.epoch.replace(sh.camera + " · ", ""))}<br>${sh.ts ? ftime(sh.ts) : esc(clipTail(sh.clip))}`;
@@ -227,7 +317,8 @@ const clamp01 = (x) => Math.max(0, Math.min(1, x));
 function lvDraw(ts) {
   const L = LV; if (!L || !L.cv.isConnected) return;
   L.raf = 0;
-  const g = L.g, W = L.cv.width, H = L.cv.height, S = L.cur;
+  const g = L.g, W = LV_W, H = LV_H, S = L.cur;
+  g.setTransform(L.cv.width / W, 0, 0, L.cv.height / H, 0, 0);     // the code below draws in 480x270, the canvas is sharper
   g.fillStyle = "#0b1116"; g.fillRect(0, 0, W, H);
   if (!S) {
     g.strokeStyle = "rgba(93,202,165,.18)"; g.lineWidth = 1;
@@ -263,8 +354,14 @@ function lvDraw(ts) {
     for (let i = 0; i < 576; i++) {
       const v = S.mapA[i]; if (v < 25 || lvRand(i) > p) continue;
       const x = (i % 32) * cw, y = Math.floor(i / 32) * chh;
-      g.fillStyle = `rgba(255,130,30,${Math.min(0.78, (v / 255) * 1.4)})`; g.fillRect(x + 1, y + 1, cw - 2, chh - 2);
+      g.fillStyle = `rgba(255,45,150,${Math.min(0.62, (v / 255) * 1.2)})`; g.fillRect(x + 1, y + 1, cw - 2, chh - 2);
     }
+  }
+  // the piece magnified in the zoom window: a bracket frame with a label
+  if (S.zoom) {
+    const z = S.zoom, zx = z.x * W, zy = z.y * H, zw = z.w * W, zh = z.h * H;
+    g.strokeStyle = "rgba(255,255,255,.85)"; g.lineWidth = 1.5; g.setLineDash([4, 3]); g.strokeRect(zx, zy, zw, zh); g.setLineDash([]);
+    g.fillStyle = "rgba(255,255,255,.92)"; g.font = "10px Consolas, monospace"; g.fillText("ZOOM ×5", zx + 2, zy > 12 ? zy - 3 : zy + zh + 10);
   }
   // boxes: brackets grow from the centre, then the label
   const bp = clamp01((t - 1200) / 450);

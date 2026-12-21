@@ -23,13 +23,27 @@ async function m2Poll() {
   else { try { RESUME = await api("/api/stage/resume"); } catch (e) { RESUME = null; } }
 }
 
+// Progress of a step as the person counts it: what earlier runs did (before a pause or a restart) plus this run.
+const jDone = (j) => (j.done || 0) + (j.before || 0);
+const jTodo = (j) => (j.todo || 0) + (j.before || 0);
+const jBeforeNote = (j) => (j.before ? `В этом запуске: ${int(j.done)} из ${int(j.todo)}. Раньше уже было сделано: ${int(j.before)}. Готовое не пересчитывается.` : "");
+
+// Where the person goes to watch a running job (the whole bar is a link there).
+function jobBarTarget() {
+  if (typeof CJOB !== "undefined" && CJOB && CJOB.running) return "#/convert";
+  if (typeof MJOB !== "undefined" && MJOB && MJOB.running) return "#/monthly";
+  if (SJOB && SJOB.running) return "#/stages";
+  if (AJOB && AJOB.running) return "#/quarantine";
+  return "#/stages";
+}
+
 function m2JobBar() {
   for (const [j, stop] of [[SJOB, "m2stop"], [AJOB, "m2astop"]]) {
     if (!j || !j.running) continue;
     const eta = stop === "m2stop" ? jobEtaHtml(j) : (() => { const el = Math.max(1, Date.now() / 1000 - j.started), rate = j.done / el; return `${nf(rate * 60, 0)}/мин · осталось ≈ ${rate > 0 ? fdur((j.todo - j.done) / rate) : "…"}`; })();
     const pause = stop === "m2stop" ? `<button data-m2="m2pause" data-on="${j.paused ? 0 : 1}" ${j.stopping ? "disabled" : ""}>${j.paused ? "▶️ Продолжить" : "⏸ Пауза"}</button>` : "";
-    return `<b>${KIND_LABEL[j.kind] || j.kind}</b>${j.step ? `<span>${esc(j.step)}</span>` : ""}<span>${int(j.done)} / ${int(j.todo)} (${pct(j.done, j.todo)})${j.share_waiting ? " · ⏳ жду шару" : ""}</span>
-      <div class="bar"><i style="width:${j.todo ? (100 * j.done) / j.todo : 0}%"></i></div>
+    return `<b>${KIND_LABEL[j.kind] || j.kind}</b>${j.step ? `<span>${esc(j.step)}</span>` : ""}<span title="${esc(jBeforeNote(j))}">${int(jDone(j))} / ${int(jTodo(j))} (${pct(jDone(j), jTodo(j))})${j.share_waiting ? " · ⏳ жду шару" : ""}</span>
+      <div class="bar"><i style="width:${jTodo(j) ? (100 * jDone(j)) / jTodo(j) : 0}%"></i></div>
       <span>${eta}</span>${pause}
       <button data-m2="${stop}" ${j.stopping ? "disabled" : ""}>${j.stopping ? "Останавливаю…" : "⏹ Остановить"}</button>`;
   }

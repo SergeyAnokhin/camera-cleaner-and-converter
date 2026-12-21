@@ -14,7 +14,7 @@ use crate::indexer::DENSE_CLIPS;
 use crate::motion::{self, analyze_file_opts, AnErr, Chooser, MaskAcc, Metrics, Params, Selected, Zones, FH, FW, GH, GW, MH, MW};
 use crate::profiles;
 use crate::providers::b64;
-use crate::stage::{share_alive, shrink_rgb, wait_for_share, LiveShot, StageJob, Unit, SHOT_H, SHOT_W};
+use crate::stage::{crop_rgb, share_alive, shrink_rgb, wait_for_share, LiveShot, LiveZoom, StageJob, Unit, SHOT_H, SHOT_W};
 use crate::{db, sys};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -423,7 +423,7 @@ fn run_profile(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, p: &Params, ep
                             Err(AnErr::Failed(msg)) => job.tick(t.unit, false, Some(format!("{}: {msg}", t.path))),
                             Ok(m) => {
                                 st.acc.lock().unwrap().add(&m);
-                                live_clip(job, e, &t.path, 0, &m, "profile", None);
+                                live_clip(job, e, &t.path, 0, &m, "profile", None, None);
                                 job.timed(t0.elapsed().as_micros() as u64);
                                 job.tick(t.unit, true, None);
                             }
@@ -553,8 +553,39 @@ fn cells_from_moving(cells: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Size of the magnified piece, in pixels of the 320x180 frame: shown 5 times larger.
+const ZOOM_W: usize = 64;
+const ZOOM_H: usize = 36;
+
+/// Top-left corner of the piece to magnify: centred on the strongest changes of the peak pair
+/// (cells within half of the strongest one, weighted), kept inside the frame. `None` = nothing changed.
+fn zoom_origin(peak_map: &[u8]) -> Option<(usize, usize)> {
+    let max = peak_map.iter().copied().max().unwrap_or(0);
+    if max < 20 || peak_map.len() != GW * GH {
+        return None;
+    }
+    let (cw, ch) = (FW / GW, FH / GH);
+    let (mut sx, mut sy, mut sw) = (0f32, 0f32, 0f32);
+    for (i, &v) in peak_map.iter().enumerate() {
+        if v as u32 * 2 >= max as u32 {
+            let w = v as f32;
+            sx += w * (((i % GW) * cw) as f32 + cw as f32 / 2.0);
+            sy += w * (((i / GW) * ch) as f32 + ch as f32 / 2.0);
+            sw += w;
+        }
+    }
+    let (cx, cy) = (sx / sw, sy / sw);
+    let x0 = (cx - ZOOM_W as f32 / 2.0).round().clamp(0.0, (FW - ZOOM_W) as f32) as usize;
+    let y0 = (cy - ZOOM_H as f32 / 2.0).round().clamp(0.0, (FH - ZOOM_H) as f32) as usize;
+    Some((x0, y0))
+}
+
 /// What a finished clip adds to the live view: a ticker line always, a picture when one was copied.
-fn live_clip(job: &StageJob, e: &EpochInfo, path: &str, ts: i64, m: &Metrics, kind: &str, sel: Option<&Selected>) {
+///
+/// `hi` = (ffmpeg, clip, frames per second of the analysis): where to cut the sharp zoom from. The cut is one short
+/// ffmpeg run in its own thread, only for a clip with movement, only while somebody watches, only one at a time
+/// (and at most one picture per 1.5 s anyway); if it is busy or fails, the small zoom made from the analysis frames stays.
+fn live_clip(job: &Arc<StageJob>, e: &EpochInfo, path: &str, ts: i64, m: &Metrics, kind: &str, sel: Option<&Selected>, hi: Option<(&str, &Path, u32)>) {
     let moving = m.blob_max >= 0.01 || m.m_out_max >= 0.02;
     let night = m.phase == 1;
     let (cls, verdict, note) = if kind == "profile" {
@@ -578,7 +609,8 @@ fn live_clip(job: &StageJob, e: &EpochInfo, path: &str, ts: i64, m: &Metrics, ki
         (_, Some(s)) => cells_from_selected(s),
         _ => vec![0u8; GW * GH],
     };
-    job.live.shot(LiveShot {
+    let zoom = if cls == "motion" && m.shot_prev.len() == m.shot.len() { zoom_origin(&m.peak_map).map(|(x0, y0)| zoom_of(m, x0, y0)) } else { None };
+    let shot = LiveShot {
         kind: kind.into(),
         camera: e.camera.clone(),
         epoch: e.label(),
@@ -594,8 +626,54 @@ fn live_clip(job: &StageJob, e: &EpochInfo, path: &str, ts: i64, m: &Metrics, ki
         verdict: format!("{verdict}{tags}"),
         cls: cls.into(),
         note,
+        zoom: None,
         ..Default::default()
+    };
+    let Some((ffmpeg, clip, fps)) = hi else {
+        job.live.shot(LiveShot { zoom, ..shot });
+        return;
+    };
+    let Some(small) = zoom else {
+        job.live.shot(shot);
+        return;
+    };
+    if !job.live.take_hires() {
+        job.live.shot(LiveShot { zoom: Some(small), ..shot });
+        return;
+    }
+    // The sharp piece: the same place, cut from the video itself, the frame before the peak and the peak frame.
+    let (job, ffmpeg, clip) = (job.clone(), ffmpeg.to_string(), clip.to_path_buf());
+    let start = (m.peak as f64 - 1.0 / fps.max(1) as f64).max(0.0);
+    std::thread::spawn(move || {
+        struct Release(Arc<StageJob>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.live.release_hires();
+            }
+        }
+        let _free = Release(job.clone());
+        let mut z = small;
+        if let Ok((a, b)) = motion::grab_zoom_pair(&ffmpeg, &clip, start, fps, z.x, z.y, z.w, z.h, &|| job.cancelled()) {
+            z.pw = motion::ZOOM_HI_W as u32;
+            z.ph = motion::ZOOM_HI_H as u32;
+            z.a = b64(&a);
+            z.b = b64(&b);
+        }
+        job.live.shot(LiveShot { zoom: Some(z), ..shot });
     });
+}
+
+fn zoom_of(m: &Metrics, x0: usize, y0: usize) -> LiveZoom {
+    LiveZoom {
+        x: x0 as f32 / FW as f32,
+        y: y0 as f32 / FH as f32,
+        w: ZOOM_W as f32 / FW as f32,
+        h: ZOOM_H as f32 / FH as f32,
+        pw: ZOOM_W as u32,
+        ph: ZOOM_H as u32,
+        a: b64(&crop_rgb(&m.shot_prev, FW, FH, x0, y0, ZOOM_W, ZOOM_H)),
+        b: b64(&crop_rgb(&m.shot, FW, FH, x0, y0, ZOOM_W, ZOOM_H)),
+    }
 }
 
 // ---------------------------------------------------------------- motion stage
@@ -646,6 +724,19 @@ pub fn zones_state(conn: &Connection, epoch_id: i64) -> rusqlite::Result<Value> 
     let (t0, t1) = e.ts_range();
     let count = |cmp: &str| conn.query_row(&format!("SELECT count(*) FROM motion WHERE camera_id=?1 AND ts>=?2 AND ts<?3 AND hash{cmp}?4"), params![e.camera_id, t0, t1, ctx.hash], |r| r.get::<_, i64>(0));
     Ok(json!({ "analysed": true, "epoch": e.label(), "camera_id": e.camera_id, "role": e.role, "current": count("=")?, "stale": count("<>")?, "zones": serde_json::from_str::<Value>(&e.zones).unwrap_or(json!([])) }))
+}
+
+/// Clips of the epoch inside the scope, done or not: the whole of what a full run would cover.
+fn scope_count(conn: &Connection, e: &EpochInfo, scope: Scope) -> rusqlite::Result<u64> {
+    let (t0, t1) = e.ts_range();
+    let n: i64 = conn.query_row(
+        "SELECT count(*) FROM files f
+         LEFT JOIN rollup r ON r.camera_id=f.camera_id AND r.day=f.ts/86400 AND r.hour=(f.ts%86400)/3600
+         WHERE f.camera_id=?1 AND f.missing=0 AND f.ts>=?2 AND f.ts<?3 AND (?4=0 OR r.clips>=?5)",
+        params![e.camera_id, t0, t1, (scope == Scope::Dense) as i64, DENSE_CLIPS],
+        |r| r.get(0),
+    )?;
+    Ok(n.max(0) as u64)
 }
 
 /// Clips of the epoch that have no result under the current hash, hot hours first.
@@ -750,13 +841,18 @@ pub(crate) fn run_motion(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, p: &
     for (ui, e) in epochs.iter().enumerate() {
         let ctx = Arc::new(EpochCtx::load(&conn, &e.method.mp(), e).map_err(e2s)?);
         let mut list = if opts.only_stale { stale_rows(&conn, e, &ctx.hash).map_err(e2s)? } else { pending(&conn, e, &ctx.hash, opts.scope, opts.keep_done).map_err(e2s)? };
+        // What earlier runs already did in this scope: shown as progress, so "continue" does not look like a restart.
+        // A trial run (limit) and a re-run of stale clips are their own small tasks: no carried-over part.
+        let before = if opts.limit.is_none() && !opts.only_stale { scope_count(&conn, e, opts.scope).map_err(e2s)?.saturating_sub(list.len() as u64) } else { 0 };
         if let Some(k) = opts.limit {
             list = densest_run(list, k);
         }
         total += list.len() as u64;
         let n = list.len() as u64;
+        job.add_before(before);
         job.unit(ui, |u| {
-            u.total = n;
+            u.total = n + before;
+            u.done = before;
             if n == 0 {
                 u.state = "done".into();
                 u.message = "всё уже посчитано".into();
@@ -813,7 +909,7 @@ pub(crate) fn run_motion(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, p: &
                             Ok(m) => {
                                 let state = if m.pairs == 0 { 3 } else { 1 };
                                 let r = save_row(&conn, e, &ctx.hash, path, *ts, *size, state, Some(&m), "");
-                                live_clip(job, e, path, *ts, &m, "motion", Some(&ctx.choose(day, m.phase)));
+                                live_clip(job, e, path, *ts, &m, "motion", Some(&ctx.choose(day, m.phase)), Some((&ffmpeg, &clip, p.fps)));
                                 job.timed(t0.elapsed().as_micros() as u64);
                                 job.tick(ui, r.is_ok(), r.err().map(|x| format!("база данных: {x}")));
                             }
@@ -1133,6 +1229,8 @@ mod tests {
         }
         let again = pending(&conn, &e, "h1", Scope::All, false).unwrap();
         assert_eq!(again.len(), 2, "only what is not done");
+        // the progress of the continued run counts what was done before it: 2 of 4, not 0 of 2
+        assert_eq!(scope_count(&conn, &e, Scope::All).unwrap() - again.len() as u64, 2);
         assert!(again.iter().all(|c| first[2..].contains(c)));
         let saved: i64 = conn.query_row("SELECT count(*) FROM motion WHERE hash='h1' AND state=1", [], |r| r.get(0)).unwrap();
         assert_eq!(saved, 2, "nothing written before the break is lost");
@@ -1178,6 +1276,33 @@ mod tests {
         assert_eq!(pending(&conn, &e, "new", Scope::All, false).unwrap().len(), 2, "a later redo takes exactly the stale two");
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zoom_is_centred_on_the_change_and_stays_inside_the_frame() {
+        assert_eq!(zoom_origin(&vec![0u8; GW * GH]), None, "nothing changed: nothing to magnify");
+        assert_eq!(zoom_origin(&[1, 2, 3]), None, "a map of the wrong size is ignored");
+        let mut map = vec![0u8; GW * GH];
+        map[9 * GW + 16] = 200; // the middle of the frame
+        let (x0, y0) = zoom_origin(&map).unwrap();
+        assert_eq!((x0, y0), (16 * 10 + 5 - ZOOM_W / 2, 9 * 10 + 5 - ZOOM_H / 2));
+        let mut corner = vec![0u8; GW * GH];
+        corner[0] = 255; // the very corner: the piece is pushed inside
+        assert_eq!(zoom_origin(&corner), Some((0, 0)));
+        let mut far = vec![0u8; GW * GH];
+        far[GW * GH - 1] = 255;
+        assert_eq!(zoom_origin(&far), Some((FW - ZOOM_W, FH - ZOOM_H)));
+    }
+
+    #[test]
+    fn crop_takes_the_right_pixels() {
+        let (sw, sh) = (8usize, 6usize);
+        let src: Vec<u8> = (0..sw * sh).flat_map(|i| [i as u8, 0, 0]).collect();
+        let c = crop_rgb(&src, sw, sh, 2, 1, 3, 2);
+        assert_eq!(c.len(), 3 * 2 * 3);
+        assert_eq!(c[0], (sw + 2) as u8, "top-left of the piece is pixel (2,1)");
+        assert_eq!(c[3 * 3], (2 * sw + 2) as u8, "the second row starts at (2,2)");
+        assert_eq!(crop_rgb(&src, sw, sh, 7, 5, 3, 3), vec![0u8; 27], "a piece sticking out gives black, not a panic");
     }
 
     #[test]

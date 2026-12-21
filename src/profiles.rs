@@ -51,17 +51,23 @@ pub struct EpochRow {
     pub method_ver: i64,
     /// Quality of the H.265 re-encode (JSON, stage M6); `{}` = defaults, switched off.
     pub convert: String,
+    /// Name, role, zones and settings were copied from the previous epoch when this one was created
+    /// and the zones have not been looked at on this epoch's own frames yet.
+    pub inherited: bool,
 }
 
 impl EpochRow {
     /// The user has put something into this epoch; it must survive a re-suggestion.
     fn touched(&self) -> bool {
-        !self.name.is_empty() || !self.role.is_empty() || !self.note.is_empty() || self.zones != "[]" || self.no_cloud || self.cloud_ok || self.method_ver > 0 || self.convert != "{}"
+        // Copied content is not "put in" by the user: a re-suggestion may replace such an epoch, and the
+        // previous epoch (which has the same content) covers its days again.
+        !self.inherited
+            && (!self.name.is_empty() || !self.role.is_empty() || !self.note.is_empty() || self.zones != "[]" || self.no_cloud || self.cloud_ok || self.method_ver > 0 || self.convert != "{}")
     }
 }
 
 pub fn load_epochs(conn: &Connection, camera_id: i64) -> rusqlite::Result<Vec<EpochRow>> {
-    let mut st = conn.prepare("SELECT id,start_day,name,role,note,zones,no_cloud,confirmed,origin,score,cloud_ok,method,method_ver,convert FROM epochs WHERE camera_id=?1 ORDER BY start_day")?;
+    let mut st = conn.prepare("SELECT id,start_day,name,role,note,zones,no_cloud,confirmed,origin,score,cloud_ok,method,method_ver,convert,inherited FROM epochs WHERE camera_id=?1 ORDER BY start_day")?;
     let rows = st.query_map([camera_id], |r| {
         Ok(EpochRow {
             id: r.get(0)?,
@@ -78,6 +84,7 @@ pub fn load_epochs(conn: &Connection, camera_id: i64) -> rusqlite::Result<Vec<Ep
             method: r.get(11)?,
             method_ver: r.get(12)?,
             convert: r.get(13)?,
+            inherited: r.get::<_, i64>(14)? != 0,
         })
     })?;
     rows.collect()
@@ -148,6 +155,30 @@ fn ensure_first(conn: &Connection, camera_id: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Inserts an epoch starting on `day` that CONTINUES the one before it: the same name, role, note, zones,
+/// cloud settings and re-encode quality. A camera that was nudged a little is still the same place, and
+/// the user's work on the earlier part (zones drawn, a name given) must not be lost. When something was
+/// copied the epoch is marked `inherited`: its zones are shown as "to be checked" until the user looks
+/// at them on the epoch's own frames. Returns the new id, 0 when an epoch already starts that day.
+fn insert_heir(conn: &Connection, camera_id: i64, day: i64, origin: &str, confirmed: bool, score: Option<f64>) -> rusqlite::Result<i64> {
+    type Parent = (String, String, String, String, i64, i64, String);
+    let parent: Option<Parent> = conn
+        .query_row(
+            "SELECT name,role,note,zones,no_cloud,cloud_ok,convert FROM epochs WHERE camera_id=?1 AND start_day<?2 ORDER BY start_day DESC LIMIT 1",
+            params![camera_id, day],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        )
+        .optional()?;
+    let (name, role, note, zones, no_cloud, cloud_ok, convert) = parent.unwrap_or_else(|| (String::new(), String::new(), String::new(), "[]".into(), 0, 0, "{}".into()));
+    let copied = !name.is_empty() || !role.is_empty() || !note.is_empty() || zones != "[]" || no_cloud != 0 || cloud_ok != 0 || convert != "{}";
+    let now = db::now();
+    let n = conn.execute(
+        "INSERT OR IGNORE INTO epochs(camera_id,start_day,name,role,note,zones,no_cloud,cloud_ok,convert,confirmed,origin,score,inherited,created,updated) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14)",
+        params![camera_id, day, name, role, note, zones, no_cloud, cloud_ok, convert, confirmed as i64, origin, score, copied as i64, now],
+    )?;
+    Ok(if n > 0 { conn.last_insert_rowid() } else { 0 })
+}
+
 /// Replaces the suggested (untouched, unconfirmed) boundaries with fresh candidates.
 /// Confirmed, manual, named or drawn-on epochs stay. Returns (added, removed).
 pub fn regenerate(conn: &Connection, camera_id: i64, level: u8) -> rusqlite::Result<(usize, usize)> {
@@ -167,14 +198,14 @@ pub fn regenerate(conn: &Connection, camera_id: i64, level: u8) -> rusqlite::Res
     }
     let kept: Vec<i64> = load_epochs(conn, camera_id)?.iter().map(|e| e.start_day).collect();
     let rejected: Vec<i64> = conn.prepare("SELECT day FROM epoch_rejects WHERE camera_id=?1")?.query_map([camera_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    let now = db::now();
     let mut added = 0;
     for i in cands {
         let g = &gaps[i];
         if kept.iter().chain(rejected.iter()).any(|&d| (d - g.day).abs() <= NEAR) {
             continue;
         }
-        added += conn.execute("INSERT OR IGNORE INTO epochs(camera_id,start_day,confirmed,origin,score,created,updated) VALUES(?1,?2,0,'auto',?3,?4,?4)", params![camera_id, g.day, g.across as f64, now])?;
+        // A new boundary inside an epoch continues it: same name, role and zones (to be checked on the new frames).
+        added += (insert_heir(conn, camera_id, g.day, "auto", false, Some(g.across as f64))? > 0) as usize;
     }
     Ok((added, removed))
 }
@@ -209,6 +240,44 @@ fn range_stats(conn: &Connection, camera_id: i64, from: i64, to: i64) -> rusqlit
 
 fn gap_json(g: &scene::Gap) -> Value {
     json!({ "day": g.day, "prev_day": g.prev_day, "adj": round3(g.adj), "across": round3(g.across), "within": round3(g.within) })
+}
+
+/// The weakest spot of an epoch: the place inside it where the app's own rule (at the usual sensitivity 3,
+/// calibrated on the camera's own noise) would put a boundary, the lowest similarity of them. `span` = the
+/// epoch's frames `[first, end)` in the list of compared days; places within the comparison window of its
+/// edges are left out (their window reaches into the neighbour epoch). `Null` = no such place, or too few frames.
+/// A hit in the middle of an epoch means the camera may have been moved there, and the zones drawn on one frame
+/// fit only a part of the epoch. `rejected` = the user removed a suggested boundary there earlier (it is not
+/// suggested again; add it by hand with "Добавить границу").
+fn weakest_inside(gaps: &[scene::Gap], span: (usize, usize), rejected: &[i64]) -> Value {
+    let (max_across, min_drop) = scene::thresholds(gaps, 3);
+    let (i0, i1) = span;
+    let worst = gaps
+        .iter()
+        .filter(|g| g.idx >= i0 + scene::WINDOW && g.idx + scene::WINDOW <= i1 && g.across < max_across && g.within - g.across > min_drop)
+        .min_by(|a, b| a.across.partial_cmp(&b.across).unwrap_or(std::cmp::Ordering::Equal));
+    match worst {
+        Some(g) => json!({ "day": g.day, "across": round3(g.across), "adj": round3(g.adj), "rejected": rejected.iter().any(|d| (d - g.day).abs() <= NEAR) }),
+        None => Value::Null,
+    }
+}
+
+fn rejected_days(conn: &Connection, camera_id: i64) -> Vec<i64> {
+    conn.prepare("SELECT day FROM epoch_rejects WHERE camera_id=?1").and_then(|mut st| st.query_map([camera_id], |r| r.get(0))?.collect()).unwrap_or_default()
+}
+
+/// How exact the zones of an epoch must be: by how much of the camera's recording lives in it.
+/// "high": 20 000 clips, or a quarter of the camera's clips when that is at least 8 000; "mid": 3 000 clips, or
+/// 5 % of the camera's clips when that is at least 1 000; else "low" (a few hundred clips do not justify exact zones).
+pub fn importance(clips: i64, camera_clips: i64) -> &'static str {
+    let share = if camera_clips > 0 { clips as f64 / camera_clips as f64 } else { 0.0 };
+    if clips >= 20_000 || (share >= 0.25 && clips >= 8_000) {
+        "high"
+    } else if clips >= 3_000 || (share >= 0.05 && clips >= 1_000) {
+        "mid"
+    } else {
+        "low"
+    }
 }
 
 fn round3(v: f32) -> f64 {
@@ -251,6 +320,7 @@ pub fn timeline(conn: &Connection, camera_id: i64) -> rusqlite::Result<Value> {
     let (thr_across, thr_drop) = scene::thresholds(&gaps, level);
 
     let rows = load_epochs(conn, camera_id)?;
+    let rejects = rejected_days(conn, camera_id);
     let drafts = drafts(conn, camera_id);
     let (first, last) = span.unwrap_or((0, 0));
     let mut epochs = Vec::new();
@@ -282,6 +352,9 @@ pub fn timeline(conn: &Connection, camera_id: i64) -> rusqlite::Result<Value> {
             "cloud_allowed": cloud_allowed(&e.role, e.no_cloud, e.cloud_ok), "confirmed": e.confirmed || i == 0, "origin": e.origin,
             "zones": serde_json::from_str::<Value>(&e.zones).unwrap_or(json!([])), "frames": frames, "samples": samples,
             "boundary": boundary, "score": e.score, "draft": drafts.get(&e.id).cloned().unwrap_or(Value::Null),
+            "inherited": e.inherited, "importance": importance(clips, files), "drift": weakest_inside(&gaps, (idx0, idx1), &rejects),
+            "share_clips": if files > 0 { clips as f64 / files as f64 } else { 0.0 },
+            "share_days": if total_days > 0 { active as f64 / total_days as f64 } else { 0.0 },
         }));
     }
     let curve: Vec<Value> = gaps.iter().map(|g| json!([g.day, round3(g.across), round3(g.adj)])).collect();
@@ -290,6 +363,41 @@ pub fn timeline(conn: &Connection, camera_id: i64) -> rusqlite::Result<Value> {
         "sens": level, "thresholds": { "across": thr_across, "drop": thr_drop },
         "epochs": epochs, "curve": curve, "roles": role_list(),
     }))
+}
+
+/// Every epoch of every camera with video, what is in it (days, clips, volume) and what is still to do with
+/// its zones: the list "where is it worth being exact", sorted by clips, biggest first.
+pub fn worklist(conn: &Connection) -> rusqlite::Result<Value> {
+    let mut out = Vec::new();
+    for (camera_id, camera) in crate::epochs::video_cameras(conn)? {
+        let files: i64 = conn.query_row("SELECT files FROM cameras WHERE id=?1", [camera_id], |r| r.get(0))?;
+        let Some((first, last)) = span(conn, camera_id)? else { continue };
+        let rows = load_epochs(conn, camera_id)?;
+        let days = comparable(load_days(conn, camera_id).unwrap_or_default()).0; // no frames table / no frames: no drift data
+        let gaps = scene::gaps(&days);
+        let rejects = rejected_days(conn, camera_id);
+        for (i, e) in rows.iter().enumerate() {
+            let start = if i == 0 { first.min(e.start_day) } else { e.start_day };
+            let end = rows.get(i + 1).map(|n| n.start_day - 1).unwrap_or(last);
+            let (active, clips, bytes) = range_stats(conn, camera_id, start, end)?;
+            let (idx0, idx1) = (days.partition_point(|m| m.day < start), days.partition_point(|m| m.day <= end));
+            let frames = idx1 - idx0;
+            let zones: Vec<Value> = serde_json::from_str::<Value>(&e.zones).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+            let kind = |k: &str| zones.iter().filter(|z| z["kind"] == k).count();
+            // analysed = results of the motion stage exist for the epoch (a table that is missing counts as none)
+            let analysed: i64 = conn.query_row("SELECT count(*) FROM motion WHERE epoch_id=?1", [e.id], |r| r.get(0)).unwrap_or(0);
+            out.push(json!({
+                "id": e.id, "camera": camera, "camera_id": camera_id, "idx": i, "start": start, "end": end, "span_days": end - start + 1, "active_days": active,
+                "clips": clips, "bytes": bytes, "name": e.name, "role": e.role, "confirmed": e.confirmed || i == 0, "origin": e.origin,
+                "zones": zones.len(), "plausible": kind("plausible"), "noise": kind("noise"), "inherited": e.inherited, "analysed": analysed,
+                "importance": importance(clips, files), "share_clips": if files > 0 { clips as f64 / files as f64 } else { 0.0 },
+                "drift": weakest_inside(&gaps, (idx0, idx1), &rejects), "frames": frames,
+                "needs_zones": matches!(e.role.as_str(), "" | "garden" | "coop" | "trap" | "street" | "other"),
+            }));
+        }
+    }
+    out.sort_by(|a, b| b["clips"].as_i64().cmp(&a["clips"].as_i64()));
+    Ok(json!({ "epochs": out }))
 }
 
 /// One epoch for its edit screen: the numbers, sample frames across it, neighbours.
@@ -406,6 +514,18 @@ pub fn update(conn: &Connection, epoch_id: i64, e: Edit) -> Result<i64, String> 
     }
     let db_err = |x: rusqlite::Error| x.to_string();
     let now = db::now();
+    // What the user really changes on an epoch whose content was copied from the previous one: his own
+    // zones make it his epoch (nothing to check any more); another edit keeps it from being replaced by
+    // a re-suggestion (it becomes a manual epoch).
+    let old: (String, String, String, i64, i64, String, i64, String) = conn
+        .query_row("SELECT name,role,note,no_cloud,cloud_ok,zones,inherited,origin FROM epochs WHERE id=?1", [epoch_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
+        .map_err(db_err)?;
+    let changed_zones = e.zones.as_ref().is_some_and(|z| serde_json::from_str::<Value>(&zones_json(z)).ok() != serde_json::from_str::<Value>(&old.5).ok());
+    let changed_other = e.name.as_ref().is_some_and(|v| v.trim().chars().take(80).collect::<String>() != old.0)
+        || e.role.as_ref().is_some_and(|v| *v != old.1)
+        || e.note.as_ref().is_some_and(|v| v.trim().chars().take(500).collect::<String>() != old.2)
+        || e.no_cloud.is_some_and(|v| v != (old.3 != 0))
+        || e.cloud_ok.is_some_and(|v| v != (old.4 != 0));
     if let Some(v) = e.name {
         conn.execute("UPDATE epochs SET name=?2, updated=?3 WHERE id=?1", params![epoch_id, v.trim().chars().take(80).collect::<String>(), now]).map_err(db_err)?;
     }
@@ -424,6 +544,20 @@ pub fn update(conn: &Connection, epoch_id: i64, e: Edit) -> Result<i64, String> 
     if let Some(z) = e.zones {
         conn.execute("UPDATE epochs SET zones=?2, updated=?3 WHERE id=?1", params![epoch_id, zones_json(&z), now]).map_err(db_err)?;
     }
+    if old.6 != 0 {
+        if changed_zones {
+            conn.execute("UPDATE epochs SET inherited=0 WHERE id=?1", [epoch_id]).map_err(db_err)?;
+        } else if changed_other && old.7 == "auto" {
+            conn.execute("UPDATE epochs SET origin='manual' WHERE id=?1", [epoch_id]).map_err(db_err)?;
+        }
+    }
+    Ok(camera_id)
+}
+
+/// "The zones fit this epoch's frames": the copied zones are the user's now, nothing left to check.
+pub fn zones_checked(conn: &Connection, epoch_id: i64) -> Result<i64, String> {
+    let camera_id: i64 = conn.query_row("SELECT camera_id FROM epochs WHERE id=?1", [epoch_id], |r| r.get(0)).map_err(|_| "эпоха не найдена".to_string())?;
+    conn.execute("UPDATE epochs SET inherited=0, updated=?2 WHERE id=?1", params![epoch_id, db::now()]).map_err(|e| e.to_string())?;
     Ok(camera_id)
 }
 
@@ -465,7 +599,8 @@ pub fn merge_into_previous(conn: &Connection, epoch_id: i64) -> Result<i64, Stri
     Ok(camera_id)
 }
 
-/// Adds a boundary on `day` (a manual one, confirmed); the new epoch inherits role and zones.
+/// Adds a boundary on `day` (a manual one, confirmed); the new epoch continues the previous one:
+/// name, role, zones and settings are copied (zones are marked "to be checked").
 pub fn split(conn: &Connection, camera_id: i64, day: i64) -> Result<i64, String> {
     let (first, last) = span(conn, camera_id).map_err(|e| e.to_string())?.ok_or("у камеры нет записей")?;
     if day <= first || day > last {
@@ -476,12 +611,7 @@ pub fn split(conn: &Connection, camera_id: i64, day: i64) -> Result<i64, String>
     if exists > 0 {
         return Err("В этот день уже начинается эпоха".into());
     }
-    let (role, zones, no_cloud, cloud_ok): (String, String, i64, i64) = conn
-        .query_row("SELECT role,zones,no_cloud,cloud_ok FROM epochs WHERE camera_id=?1 AND start_day<?2 ORDER BY start_day DESC LIMIT 1", params![camera_id, day], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .map_err(|e| e.to_string())?;
-    let now = db::now();
-    conn.execute("INSERT INTO epochs(camera_id,start_day,role,zones,no_cloud,cloud_ok,confirmed,origin,created,updated) VALUES(?1,?2,?3,?4,?5,?7,1,'manual',?6,?6)", params![camera_id, day, role, zones, no_cloud, now, cloud_ok]).map_err(|e| e.to_string())?;
-    let id = conn.last_insert_rowid();
+    let id = insert_heir(conn, camera_id, day, "manual", true, None).map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM epoch_rejects WHERE camera_id=?1 AND day BETWEEN ?2 AND ?3", params![camera_id, day - NEAR, day + NEAR]).map_err(|e| e.to_string())?;
     Ok(id)
 }
@@ -622,7 +752,7 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE epochs (id INTEGER PRIMARY KEY, camera_id INTEGER NOT NULL, start_day INTEGER NOT NULL, name TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '',
                note TEXT NOT NULL DEFAULT '', zones TEXT NOT NULL DEFAULT '[]', no_cloud INTEGER NOT NULL DEFAULT 0, cloud_ok INTEGER NOT NULL DEFAULT 0, confirmed INTEGER NOT NULL DEFAULT 0,
-               origin TEXT NOT NULL DEFAULT 'auto', score REAL, created INTEGER NOT NULL, updated INTEGER NOT NULL, method TEXT NOT NULL DEFAULT '{}', method_ver INTEGER NOT NULL DEFAULT 0, convert TEXT NOT NULL DEFAULT '{}', UNIQUE (camera_id, start_day));
+               origin TEXT NOT NULL DEFAULT 'auto', score REAL, created INTEGER NOT NULL, updated INTEGER NOT NULL, method TEXT NOT NULL DEFAULT '{}', method_ver INTEGER NOT NULL DEFAULT 0, convert TEXT NOT NULL DEFAULT '{}', inherited INTEGER NOT NULL DEFAULT 0, UNIQUE (camera_id, start_day));
              CREATE TABLE epoch_rejects (camera_id INTEGER NOT NULL, day INTEGER NOT NULL, PRIMARY KEY (camera_id, day));",
         )
         .unwrap();
@@ -652,6 +782,104 @@ mod tests {
         assert_eq!(rejected, 1);
         let t = timeline(&conn, 1);
         assert!(t.is_err(), "no epoch_days table in this test db, the error must surface and not panic");
+    }
+
+    const ZONES: &str = r#"[{"kind":"plausible","points":[[0.1,0.1],[0.9,0.1],[0.9,0.9]]}]"#;
+
+    fn give_first_epoch_work(conn: &Connection) -> i64 {
+        ensure_first(conn, 1).unwrap();
+        conn.execute("UPDATE epochs SET name='двор у сарая', role='garden', zones=?1, convert='{\"enabled\":true}' WHERE start_day=100", [ZONES]).unwrap();
+        conn.query_row("SELECT id FROM epochs WHERE start_day=100", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_new_boundary_continues_the_epoch_it_cuts_with_name_role_and_zones() {
+        let conn = mem();
+        give_first_epoch_work(&conn);
+        let id = split(&conn, 1, 150).unwrap();
+        let e = load_epochs(&conn, 1).unwrap().into_iter().find(|e| e.id == id).unwrap();
+        assert_eq!((e.name.as_str(), e.role.as_str()), ("двор у сарая", "garden"), "the same place keeps its name and role");
+        assert_eq!(e.zones, ZONES, "zones are carried over, not lost");
+        assert_eq!(e.convert, "{\"enabled\":true}", "re-encode quality too");
+        assert!(e.inherited && e.confirmed && e.origin == "manual");
+        // a third part continues the SECOND one (the closest earlier epoch), not the first
+        update(&conn, id, Edit { name: Some("ракурс B".into()), role: None, note: None, no_cloud: None, cloud_ok: None, zones: None }).unwrap();
+        let id3 = split(&conn, 1, 180).unwrap();
+        let e3 = load_epochs(&conn, 1).unwrap().into_iter().find(|e| e.id == id3).unwrap();
+        assert_eq!(e3.name, "ракурс B");
+    }
+
+    #[test]
+    fn a_suggestion_that_only_copies_is_replaced_by_the_next_one_but_user_work_stays() {
+        let conn = mem();
+        give_first_epoch_work(&conn);
+        // a suggested boundary the way `regenerate` makes it
+        let a = insert_heir(&conn, 1, 120, "auto", false, Some(0.3)).unwrap();
+        let b = insert_heir(&conn, 1, 160, "auto", false, Some(0.2)).unwrap();
+        let rows = load_epochs(&conn, 1).unwrap();
+        assert!(rows.iter().filter(|r| r.id == a || r.id == b).all(|r| r.inherited && r.zones == ZONES && !r.touched()), "copied content is not user work");
+        // the user draws his own zones on the second one: it is his now and survives
+        let own = parse_zones(&json!([{ "kind": "noise", "points": [[0, 0], [1, 0], [1, 1]] }])).unwrap();
+        update(&conn, b, Edit { name: None, role: None, note: None, no_cloud: None, cloud_ok: None, zones: Some(own) }).unwrap();
+        let rows = load_epochs(&conn, 1).unwrap();
+        let rb = rows.iter().find(|r| r.id == b).unwrap();
+        assert!(!rb.inherited && rb.touched(), "own zones: protected from a re-suggestion");
+        // saving the epoch screen without changing anything does not count as a review
+        let ra = rows.iter().find(|r| r.id == a).unwrap();
+        update(&conn, a, Edit { name: Some(ra.name.clone()), role: Some(ra.role.clone()), note: Some(ra.note.clone()), no_cloud: Some(false), cloud_ok: Some(false), zones: parse_zones(&serde_json::from_str::<Value>(&ra.zones).unwrap()).ok() }).unwrap();
+        let ra = load_epochs(&conn, 1).unwrap().into_iter().find(|r| r.id == a).unwrap();
+        assert!(ra.inherited && ra.origin == "auto", "an unchanged save leaves a copied epoch as it was");
+        // a renamed copy is taken over by the user: it becomes manual and is kept
+        update(&conn, a, Edit { name: Some("после уборки".into()), role: None, note: None, no_cloud: None, cloud_ok: None, zones: None }).unwrap();
+        let ra = load_epochs(&conn, 1).unwrap().into_iter().find(|r| r.id == a).unwrap();
+        assert_eq!(ra.origin, "manual");
+        zones_checked(&conn, a).unwrap();
+        assert!(!load_epochs(&conn, 1).unwrap().into_iter().find(|r| r.id == a).unwrap().inherited);
+    }
+
+    #[test]
+    fn the_worklist_gives_length_clips_and_zone_state_of_every_epoch() {
+        let conn = mem();
+        give_first_epoch_work(&conn);
+        split(&conn, 1, 150).unwrap();
+        let w = worklist(&conn).unwrap();
+        let list = w["epochs"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        let second = list.iter().find(|e| e["start"] == 150).unwrap();
+        assert_eq!((second["span_days"].as_i64(), second["active_days"].as_i64(), second["clips"].as_i64()), (Some(50), Some(50), Some(250)), "days 150..199, 5 clips a day");
+        assert_eq!((second["zones"].as_i64(), second["plausible"].as_i64(), second["inherited"].as_bool()), (Some(1), Some(1), Some(true)));
+        assert_eq!(second["analysed"], 0, "no motion table: nothing analysed, no error");
+        assert!(second["drift"].is_null(), "no frames: nothing to say about the scene");
+        assert_eq!(list[0]["clips"].as_i64(), Some(250), "biggest first (ties keep the order)");
+    }
+
+    #[test]
+    fn the_weakest_spot_inside_an_epoch_points_at_a_moved_camera() {
+        // 40 gaps, one per frame; most look alike (0.9), one deep dip at frame 20 (a moved camera)
+        let g = |idx: usize, across: f32| scene::Gap { idx, day: 100 + idx as i64, prev_day: 99 + idx as i64, adj: across, across, within: 0.95 };
+        let gaps: Vec<scene::Gap> = (1..40).map(|i| g(i, if i == 20 { 0.30 } else { 0.9 })).collect();
+        let w = weakest_inside(&gaps, (0, 40), &[]);
+        assert_eq!((w["day"].as_i64(), w["across"].as_f64(), w["rejected"].as_bool()), (Some(120), Some(0.3), Some(false)));
+        assert_eq!(weakest_inside(&gaps, (0, 40), &[118])["rejected"], true, "a boundary the user removed earlier (within 3 days) is reported as such");
+        // a dip within the window of the epoch's start or end belongs to the neighbouring epoch's boundary
+        assert!(weakest_inside(&gaps, (19, 40), &[]).is_null(), "idx 20 is within 3 frames of the epoch's first frame 19");
+        assert!(weakest_inside(&gaps, (0, 22), &[]).is_null(), "and within 3 frames of its end");
+        assert!(weakest_inside(&gaps, (30, 40), &[]).is_null(), "outside the epoch");
+        // an even camera has no weak spot, and too few frames say nothing
+        let flat: Vec<scene::Gap> = (1..40).map(|i| g(i, 0.9)).collect();
+        assert!(weakest_inside(&flat, (0, 40), &[]).is_null());
+        assert!(weakest_inside(&[], (0, 0), &[]).is_null());
+    }
+
+    #[test]
+    fn importance_follows_the_share_of_the_cameras_clips() {
+        assert_eq!(importance(34_617, 50_668), "high");
+        assert_eq!(importance(5_000, 400_000), "mid", "3000 clips are enough even for a small share");
+        assert_eq!(importance(1_300, 5_000), "mid", "a big share of a small camera");
+        assert_eq!(importance(500, 5_000), "low", "a few hundred clips are not worth exact zones");
+        assert_eq!(importance(9_000, 30_000), "high");
+        assert_eq!(importance(40, 50_668), "low");
+        assert_eq!(importance(0, 0), "low");
     }
 
     #[test]

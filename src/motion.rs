@@ -264,6 +264,8 @@ pub struct Metrics {
     pub moving_cells: Vec<u8>,
     /// The frame at the motion peak (RGB 320x180), only when the live view asked for it; empty otherwise.
     pub shot: Vec<u8>,
+    /// The frame just before `shot` (same size): "was" for the live view's zoom on what changed. Empty with `shot`.
+    pub shot_prev: Vec<u8>,
 }
 
 /// Picks the pixel selection once the first frame has told day from night.
@@ -301,6 +303,9 @@ pub struct ClipAcc<'a> {
     /// Copy the frame of the motion peak (for the live view); off by default: no cost.
     keep: bool,
     shot: Vec<u8>,
+    shot_prev: Vec<u8>,
+    /// The previous RGB frame (only while `keep`).
+    last: Vec<u8>,
 }
 
 impl<'a> ClipAcc<'a> {
@@ -336,6 +341,8 @@ impl<'a> ClipAcc<'a> {
             cellcnt: if profile { vec![0; MW * MH] } else { Vec::new() },
             keep: false,
             shot: Vec::new(),
+            shot_prev: Vec::new(),
+            last: Vec::new(),
         }
     }
 
@@ -361,9 +368,20 @@ impl<'a> ClipAcc<'a> {
         if self.have_prev {
             self.pair(mean, idx);
         }
-        if self.keep && (idx == 0 || (self.peak_idx == idx && self.pairs > 0)) {
-            self.shot.clear();
-            self.shot.extend_from_slice(rgb);
+        if self.keep {
+            if idx == 0 || (self.peak_idx == idx && self.pairs > 0) {
+                self.shot.clear();
+                self.shot.extend_from_slice(rgb);
+                // the frame before it: what the peak pair changed from (the first frame has no earlier one)
+                self.shot_prev.clear();
+                if idx == 0 || self.last.len() != rgb.len() {
+                    self.shot_prev.extend_from_slice(rgb);
+                } else {
+                    self.shot_prev.extend_from_slice(&self.last);
+                }
+            }
+            self.last.clear();
+            self.last.extend_from_slice(rgb);
         }
         std::mem::swap(&mut self.prev, &mut self.cur);
         self.prev_mean = mean;
@@ -478,6 +496,7 @@ impl<'a> ClipAcc<'a> {
             hit_pairs: self.hit_pairs,
             moving_cells,
             shot: self.shot,
+            shot_prev: self.shot_prev,
         })
     }
 }
@@ -705,6 +724,83 @@ fn analyze_path(ffmpeg: &str, clip: &Path, p: &Params, choose: Chooser, profile:
         _ => {
             let tail: String = stderr.trim().lines().last().unwrap_or("").chars().take(200).collect();
             Err(AnErr::Failed(if tail.is_empty() { "ffmpeg не вернул кадров".into() } else { tail }))
+        }
+    }
+}
+
+/// Size of the sharp zoom pieces the live view shows (RGB24).
+pub const ZOOM_HI_W: usize = 320;
+pub const ZOOM_HI_H: usize = 180;
+const ZOOM_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The live view's sharp zoom: two consecutive frames (`start` and one frame step later) cut out of the clip at
+/// full resolution. The piece is `fw` x `fh` of the frame (shares 0..1) with its corner at (`fx`, `fy`) and is
+/// returned as two RGB24 pictures of `ZOOM_HI_W` x `ZOOM_HI_H`: "was" and "became". Nothing is stored.
+/// Costs one short ffmpeg run, so the caller asks for it rarely and never in parallel.
+#[allow(clippy::too_many_arguments)]
+pub fn grab_zoom_pair(ffmpeg: &str, clip: &Path, start: f64, fps: u32, fx: f32, fy: f32, fw: f32, fh: f32, cancel: &dyn Fn() -> bool) -> Result<(Vec<u8>, Vec<u8>), AnErr> {
+    crate::mp4fix::with_repair(clip, |c| grab_zoom_at(ffmpeg, c, start, fps, (fx, fy, fw, fh), cancel))
+}
+
+fn grab_zoom_at(ffmpeg: &str, clip: &Path, start: f64, fps: u32, (fx, fy, fw, fh): (f32, f32, f32, f32), cancel: &dyn Fn() -> bool) -> Result<(Vec<u8>, Vec<u8>), AnErr> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-nostdin", "-nostats", "-v", "error"]);
+    if start > 0.0 {
+        cmd.args(["-ss", &format!("{start:.3}")]);
+    }
+    cmd.arg("-i").arg(clip);
+    let vf = format!("fps={},crop=w=iw*{fw:.5}:h=ih*{fh:.5}:x=iw*{fx:.5}:y=ih*{fy:.5},scale={ZOOM_HI_W}:{ZOOM_HI_H}:flags=lanczos", fps.max(1));
+    cmd.args(["-an", "-sn", "-vf", &vf, "-frames:v", "2", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    hide_window(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| AnErr::Failed(format!("ffmpeg не запускается: {e}")))?;
+    let mut out = child.stdout.take().expect("piped");
+    let mut err = child.stderr.take().expect("piped");
+    let out_reader = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = out.read_to_end(&mut v);
+        v
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = err.read_to_string(&mut s);
+        s
+    });
+    let t0 = std::time::Instant::now();
+    let (mut cancelled, mut timed_out) = (false, false);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => {
+                if cancel() {
+                    cancelled = true;
+                } else if t0.elapsed() > ZOOM_TIMEOUT {
+                    timed_out = true;
+                }
+                if cancelled || timed_out {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+    }
+    let bytes = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    if cancelled {
+        return Err(AnErr::Cancelled);
+    }
+    if timed_out {
+        return Err(AnErr::Failed("ffmpeg завис при вырезке куска для зума".into()));
+    }
+    let size = ZOOM_HI_W * ZOOM_HI_H * 3;
+    let mut frames = bytes.chunks_exact(size);
+    match (frames.next(), frames.next()) {
+        (Some(a), Some(b)) => Ok((a.to_vec(), b.to_vec())),
+        _ => {
+            let tail: String = stderr.trim().lines().last().unwrap_or("").chars().take(200).collect();
+            Err(AnErr::Failed(if tail.is_empty() { "ffmpeg вернул меньше двух кадров".into() } else { tail }))
         }
     }
 }

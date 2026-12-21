@@ -83,7 +83,7 @@ function zeLegend() {
   if (!el) return;
   const S = typeof LV !== "undefined" && LV && LV.cur, c = S && ZE_CACHE[S.epoch_id];
   const n = c && c.zones ? c.zones.length : null;
-  el.innerHTML = `<span><i style="background:${ZE_KIND.plausible[0]}"></i> здесь ходят люди и звери</span><span><i style="background:${ZE_KIND.noise[0]}"></i> только шум</span><span><i style="background:${ZE_KIND.clear[0]}"></i> не шум (авто-маска снята)</span><span><i class="hatch"></i> авто-маска шума</span><span><i style="background:#ff821e"></i> движение</span>`
+  el.innerHTML = `<span><i style="background:${ZE_KIND.plausible[0]}"></i> здесь ходят люди и звери</span><span><i style="background:${ZE_KIND.noise[0]}"></i> только шум</span><span><i style="background:${ZE_KIND.clear[0]}"></i> не шум (авто-маска снята)</span><span><i class="hatch"></i> авто-маска шума</span><span><i style="background:#ff3d9a"></i> движение</span>`
     + (n == null ? "" : `<span class="muted">${n ? `зон у эпохи: ${n}` : "у эпохи нет зон: смотрится вся картинка"}</span>`);
 }
 
@@ -208,7 +208,7 @@ function zeBackdrop() {
     }
     if (map) for (let i = 0; i < 576; i++) {
       const v = map[i]; if (v < 25) continue;
-      g.fillStyle = `rgba(255,130,30,${Math.min(0.7, (v / 255) * 1.3)})`;
+      g.fillStyle = `rgba(255,45,150,${Math.min(0.62, (v / 255) * 1.2)})`;
       g.fillRect((i % 32) * cw + 1, Math.floor(i / 32) * ch + 1, cw - 2, ch - 2);
     }
   }
@@ -232,10 +232,10 @@ function zeStrip() {
   const el = $("#ze-strip"); if (!el) return;
   el.innerHTML = "";
   ZE.shots.forEach((sh, i) => {
-    const c = document.createElement("canvas"); c.width = 96; c.height = 54; c.className = "lv-th" + (sh === ZE.shot ? " sel" : "");
+    const c = document.createElement("canvas"); c.width = 160; c.height = 90; c.className = "lv-th" + (sh === ZE.shot ? " sel" : "");
     c.style.setProperty("--c", LV_COLOR[sh.cls] || LV_COLOR.info);
     c.title = `${sh.ts ? ftime(sh.ts) : ""} · ${sh.note}`; c.dataset.zeshot = i;
-    c.getContext("2d").drawImage(sh.cv, 0, 0, 96, 54);
+    c.getContext("2d").drawImage(sh.cv, 0, 0, 160, 90);
     el.append(c);
   });
 }

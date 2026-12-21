@@ -39,6 +39,10 @@ pub struct SState {
     pub workers: usize,
     pub todo: u64,
     pub done: u64,
+    /// Work of this step finished by EARLIER runs (before a pause, a restart): the screens show
+    /// `before + done` of `before + todo`, so a continued run does not look like it started over.
+    /// Speed and forecast use `done` / `todo` of this run only.
+    pub before: u64,
     pub failed: u64,
     /// Workers currently waiting for the share to come back.
     pub share_waiting: usize,
@@ -151,9 +155,10 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-/// Size of the pictures of the live view (RGB, 16:9).
-pub const SHOT_W: usize = 240;
-pub const SHOT_H: usize = 135;
+/// Size of the pictures of the live view (RGB, 16:9): the analysis frame as it is, nothing thrown away
+/// (it was 240x135 and looked blurry next to the sharp zoom when stretched over the big screen).
+pub const SHOT_W: usize = 320;
+pub const SHOT_H: usize = 180;
 
 /// Nearest-neighbour reduction of an RGB24 picture.
 pub fn shrink_rgb(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
@@ -194,6 +199,35 @@ pub struct LiveBox {
     pub counted: bool,
 }
 
+/// A magnified piece of the frame where the peak pair changed: the same spot twice, before and after.
+#[derive(Serialize, Clone, Default)]
+pub struct LiveZoom {
+    /// Where the piece lies on the picture (0..1): the screen outlines it.
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Size in pixels of each of the two pieces.
+    pub pw: u32,
+    pub ph: u32,
+    /// base64 of RGB24 `pw` x `ph`: the frame before the change and the frame after it.
+    pub a: String,
+    pub b: String,
+}
+
+/// Crops `w` x `h` pixels at (`x0`, `y0`) out of an RGB24 frame `sw` wide. Short buffers give black.
+pub fn crop_rgb(src: &[u8], sw: usize, sh: usize, x0: usize, y0: usize, w: usize, h: usize) -> Vec<u8> {
+    let mut out = vec![0u8; w * h * 3];
+    if src.len() < sw * sh * 3 || x0 + w > sw || y0 + h > sh {
+        return out;
+    }
+    for y in 0..h {
+        let si = ((y0 + y) * sw + x0) * 3;
+        out[y * w * 3..(y + 1) * w * 3].copy_from_slice(&src[si..si + w * 3]);
+    }
+    out
+}
+
 /// A picture the program has just looked at, with everything it found on it.
 #[derive(Serialize, Clone, Default)]
 pub struct LiveShot {
@@ -220,6 +254,8 @@ pub struct LiveShot {
     pub verdict: String,
     pub cls: String,
     pub note: String,
+    /// "Was → became" of the place that changed most (motion clips only).
+    pub zoom: Option<LiveZoom>,
 }
 
 #[derive(Default)]
@@ -237,6 +273,8 @@ pub struct Live {
     slow: AtomicBool,
     last_shot_ms: AtomicU64,
     seq: AtomicU64,
+    /// A sharp zoom piece is being cut from the video right now (at most one at a time).
+    hires_busy: AtomicBool,
     inner: Mutex<LiveInner>,
 }
 
@@ -285,6 +323,15 @@ impl Live {
         };
         let (now, last) = (now_ms(), self.last_shot_ms.load(Ordering::SeqCst));
         now.saturating_sub(last) >= gap && self.last_shot_ms.compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+
+    /// Asks for the one place of the sharp zoom cut; `true` = yours, give it back with `release_hires`.
+    pub fn take_hires(&self) -> bool {
+        self.hires_busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+
+    pub fn release_hires(&self) {
+        self.hires_busy.store(false, Ordering::SeqCst);
     }
 
     pub fn event(&self, cls: &str, text: String) {
@@ -413,6 +460,7 @@ impl StageJob {
         st.units = units;
         st.todo = 0;
         st.done = 0;
+        st.before = 0;
         st.failed = 0;
         self.micros.store(0, Ordering::SeqCst);
         self.count.store(0, Ordering::SeqCst);
@@ -465,6 +513,11 @@ impl StageJob {
 
     pub fn add_todo(&self, n: u64) {
         self.state.lock().unwrap().todo += n;
+    }
+
+    /// Work of this step that earlier runs already did (see `SState::before`).
+    pub fn add_before(&self, n: u64) {
+        self.state.lock().unwrap().before += n;
     }
 
     pub fn tick(&self, idx: usize, ok: bool, message: Option<String>) {

@@ -144,7 +144,30 @@ function totals(cams = OV.cameras) {
 const kpi = (v, label, extra = "", cls = "") => `<div class="kpi ${cls}"><b>${v}</b><span>${label}</span>${extra ? `<em>${extra}</em>` : ""}</div>`;
 
 // ---------- job bar ----------
+// The bar is a link to the screen where the running job can be watched; the same link sits in the menu
+// («⏳ Идёт процесс»), so the way there does not depend on the simple / full mode.
 function renderJobBar() {
+  renderJobBarBody();
+  const bar = $("#jobbar"), on = bar.classList.contains("on"), nav = $("#navjob");
+  const to = on ? jobBarTarget() : "";
+  bar.dataset.to = to;
+  bar.title = on ? "Нажмите на панель, чтобы открыть экран процесса" : "";
+  if (nav) {
+    nav.classList.toggle("on", on);
+    if (on) {
+      nav.href = to;
+      nav.classList.toggle("active", currentRoute().page === to.replace(/^#\//, "").split("/")[0]);
+    }
+  }
+}
+
+document.addEventListener("click", (e) => {
+  const bar = e.target.closest("#jobbar");
+  if (!bar || !bar.dataset.to || e.target.closest("button, a")) return;
+  if (location.hash !== bar.dataset.to) location.hash = bar.dataset.to;
+});
+
+function renderJobBarBody() {
   const el = $("#jobbar");
   const m6 = m6JobBar();
   if (m6) { el.className = "on"; el.innerHTML = m6; return; }
@@ -523,6 +546,18 @@ function simWord(v) {
   return ["другая сцена", "bad"];
 }
 const simBadge = (v) => { const [w, c] = simWord(v); return `<b>${f2(v)}</b> <span class="badge ${c}">${w}</span>`; };
+// How exact the zones of an epoch must be: by how much of the camera's recording lives in it.
+const IMPORTANCE = {
+  high: ["🔴", "решающая", "bad", "Здесь основная масса записей камеры: зоны и маски стоит рисовать точно"],
+  mid: ["🟡", "заметная", "warn", "Заметная часть записей: зоны лучше проверить на кадрах из начала и конца эпохи"],
+  low: ["⚪", "небольшая", "", "Мало клипов: грубых зон достаточно, ошибка почти ничего не стоит"],
+};
+const impBadge = (e) => { const [ic, w, c, t] = IMPORTANCE[e.importance] || IMPORTANCE.low; return `<span class="badge ${c}" title="${esc(t)}">${ic} ${w}</span>`; };
+// The weakest spot INSIDE an epoch: a place where the app itself would put a boundary (a dip of similarity far below
+// the camera's own norm): the scene differs before and after it, the camera may have been moved there.
+const driftBad = (e) => !!e.drift;
+const driftText = (e) => (e.drift ? `⚠️ ${fday(e.drift.day)} · сходство ${f2(e.drift.across)}${e.drift.rejected ? " (границу убирали вы)" : ""}` : e.frames >= 8 ? "✅ провалов нет" : "—");
+const zonesState = (e) => (e.analysed > 0 ? ["🔒", "анализ сделан"] : !e.zones ? ["❌", "зон нет"] : e.inherited ? ["🟡", "унаследованы, проверьте"] : ["✅", "нарисованы"]);
 const frameUrl = (camId, day) => `/api/frame/${camId}/${day}`;
 const epName = (e) => e.name || `Эпоха ${e.idx + 1}`;
 const SIM_HELP = "Сходство 0…1: 1 — кадры одной и той же сцены (мебель, дорожки, горизонт на тех же местах), около 0 — разные. Сравниваются «края» картинки, поэтому освещение, цвет и погода почти не мешают; мешают люди в кадре, туман, грязный объектив и сдвиг камеры.";
@@ -553,7 +588,35 @@ async function pEpochs() {
         <td class="n">${int(c.epochs)}</td><td class="n">${c.epochs > 1 ? `${int(c.confirmed)} / ${int(c.epochs - 1)}` : "—"}</td><td class="n">${c.epochs ? `${int(c.with_role)} / ${int(c.epochs)}` : "—"}</td>
         <td>${c.frames_ok ? "Открыть →" : '<span class="muted">нет кадров</span>'}</td></tr>`).join("")}
     </table>
+    ${await worklistHtml()}
     <p class="muted">Камеры без видео (только снимки) здесь не показаны. Профили эпох записываются в <span class="mono">profiles/&lt;камера&gt;.toml</span> при каждой правке (папка не в git). <button data-act="exportall">📤 Записать все профили сейчас</button> <span id="exportres" class="muted"></span></p>`;
+}
+
+// "Where is it worth being exact": epochs without zones or with copied zones, the biggest first.
+async function worklistHtml() {
+  let wl;
+  try { wl = await api("/api/epochs/worklist"); } catch (err) { return ""; }
+  const rows = wl.epochs.filter((e) => e.needs_zones);
+  const todo = rows.filter((e) => !e.analysed && (!e.zones || e.inherited));
+  const done = rows.filter((e) => e.analysed);
+  const sum = (a, k) => a.reduce((x, e) => x + e[k], 0);
+  const line = (e) => { const [zi, zt] = zonesState(e); return `<tr class="click" data-go="#/epoch/${e.id}"><td>${esc(e.camera)}</td><td><b>${esc(e.name || `эпоха ${e.idx + 1}`)}</b> ${roleBadge(e.role)}</td><td>${fday(e.start)} – ${fday(e.end)}</td><td class="n"><b>${int(e.span_days)}</b></td><td class="n"><b>${int(e.clips)}</b></td><td class="n">${fb(e.bytes)}</td><td>${impBadge(e)}</td><td>${zi} ${esc(zt)}</td><td>Открыть →</td></tr>`; };
+  const head = `<tr><th>Камера</th><th>Эпоха</th><th>Период</th><th class="n">Дней</th><th class="n">Клипов</th><th class="n">Объём</th><th>Важность</th><th>Зоны</th><th></th></tr>`;
+  return `<h3>🎯 Что уточнить: где зоны важнее всего</h3>
+    <p class="muted">Эпохи без зон или с зонами, скопированными из соседней эпохи, <b>самые большие сверху</b>: именно там ошибка в зонах стоит дороже всего (в зонах считаются люди и звери, остальное — шум). Эпохи, где анализ уже сделан, сюда не входят. Осталось: <b>${int(todo.length)}</b> эпох, ${int(sum(todo, "clips"))} клипов, ${fb(sum(todo, "bytes"))}.</p>
+    ${todo.length ? `<table class="eptable">${head}${todo.slice(0, 40).map(line).join("")}</table>${todo.length > 40 ? `<p class="muted">…и ещё ${todo.length - 40} мелких эпох.</p>` : ""}` : '<p class="muted">✅ Всё размечено.</p>'}
+    ${driftHtml(wl.epochs)}
+    ${done.length ? `<details><summary class="muted">🔒 Уже проанализированные эпохи (${done.length}): их зоны лучше не менять без пересчёта</summary><table class="eptable">${head}${done.map(line).join("")}</table></details>` : ""}`;
+}
+
+// Epochs with a deep dip of scene similarity inside them: the camera was probably moved there, so zones (drawn on one frame) fit only a part.
+function driftHtml(epochs) {
+  const rows = epochs.filter(driftBad).sort((a, b) => b.clips - a.clips).slice(0, 25);
+  if (!rows.length) return "";
+  return `<h3>🔎 Где камеру, вероятно, двигали внутри эпохи</h3>
+    <p class="muted">Внутри этих эпох есть дата, до и после которой картинка заметно разная: ровно там программа сама поставила бы границу (на обычной чувствительности 3). Зоны, нарисованные на одном кадре, подходят только к части такой эпохи. Откройте ленту камеры, посмотрите кадры вокруг даты и, если камера правда сдвинулась, нажмите «Добавить границу с даты»: <b>новая часть унаследует название, роль и зоны</b>, их останется подвинуть.</p>
+    <table class="eptable"><tr><th>Камера</th><th>Эпоха</th><th>Период</th><th class="n">Дней</th><th class="n">Клипов</th><th>Важность</th><th>Провал сходства</th><th></th></tr>
+    ${rows.map((e) => `<tr class="click" data-go="#/epochs/${encodeURIComponent(e.camera)}"><td>${esc(e.camera)}</td><td><b>${esc(e.name || `эпоха ${e.idx + 1}`)}</b> ${roleBadge(e.role)}</td><td>${fday(e.start)} – ${fday(e.end)}</td><td class="n">${int(e.span_days)}</td><td class="n"><b>${int(e.clips)}</b></td><td>${impBadge(e)}</td><td>${driftText(e)}${e.analysed ? " · 🔒 анализ сделан" : ""}</td><td>Открыть ленту →</td></tr>`).join("")}</table>`;
 }
 
 // ---- one camera: timeline of epochs
@@ -583,6 +646,23 @@ function simCurve(tl) {
   });
   return `<div class="card"><svg viewBox="0 0 ${W} ${H}" width="100%" style="max-width:${W}px" id="curve" data-days="${n}">${g}</svg>
     <div class="legend"><span><i style="background:var(--accent)"></i>сходство окон «3 дня до / 3 дня после» (по нему предлагаются границы)</span><span><i style="background:#9fb3c8"></i>сходство соседних дней</span><span><i style="background:var(--ok)"></i>подтверждённая граница</span><span><i style="background:var(--bad)"></i>предложенная</span></div></div>`;
+}
+
+// One row per epoch: how long it is (days), how much was recorded in it (clips, volume) and so how exact its zones must be.
+function epochTable(eps, c) {
+  if (!eps.length) return "";
+  return `<h3>📏 Длина эпох: насколько важно быть точным</h3>
+    <p class="muted">Зоны и шумовая маска действуют на <b>все клипы эпохи</b>. Чем больше клипов, тем дороже ошибка в зонах: 🔴 решающая — основная масса записей камеры, 🟡 заметная, ⚪ небольшая (грубых зон достаточно).</p>
+    <table class="eptable">
+      <tr><th>№</th><th>Эпоха</th><th>Период</th><th class="n">Дней</th><th class="n" title="Дней, в которые камера что-то записала">С записью</th><th class="n">Клипов</th><th class="n">Объём</th><th>Доля клипов камеры</th><th>Важность</th><th>Зоны</th><th title="Самый сильный провал сходства внутри эпохи: там программа сама поставила бы границу, камеру могли двигать">Сцена внутри</th></tr>
+      ${eps.map((e) => { const [zi, zt] = zonesState(e); return `<tr class="click" data-go="#/epoch/${e.id}">
+        <td>${e.idx + 1}</td><td><b>${esc(epName(e))}</b> ${roleBadge(e.role)}</td><td>${fday(e.start)} – ${fday(e.end)}</td>
+        <td class="n"><b>${int(e.span_days)}</b></td><td class="n">${int(e.active_days)}</td><td class="n"><b>${int(e.clips)}</b></td><td class="n">${fb(e.bytes)}</td>
+        <td style="min-width:110px"><div class="meter"><i style="width:${Math.min(100, 100 * e.share_clips)}%"></i></div><small class="muted">${pct(e.clips, c.files)}</small></td>
+        <td>${impBadge(e)}</td><td>${zi} ${esc(zt)}${e.zones.length ? ` <small class="muted">(${e.zones.length})</small>` : ""}</td>
+        <td${driftBad(e) ? ' class="warn-cell"' : ""} title="${e.drift ? `сходство окон до/после ${fday(e.drift.day)}: ${f2(e.drift.across)}; ниже нормы этой камеры, программа предложила бы здесь границу` : ""}">${driftText(e)}</td></tr>`; }).join("")}
+      <tr><td></td><td><b>Всего</b></td><td>${fday(c.first_day)} – ${fday(c.last_day)}</td><td class="n"><b>${int(eps.reduce((a, e) => a + e.span_days, 0))}</b></td><td class="n">${int(eps.reduce((a, e) => a + e.active_days, 0))}</td><td class="n"><b>${int(eps.reduce((a, e) => a + e.clips, 0))}</b></td><td class="n">${fb(eps.reduce((a, e) => a + e.bytes, 0))}</td><td></td><td></td><td></td><td></td></tr>
+    </table>`;
 }
 
 function boundaryPanel(e, prev, cam) {
@@ -627,6 +707,7 @@ async function pTimeline(name) {
       ${kpi(`${eps.filter((e) => e.role).length} / ${eps.length}`, "🎭 эпох с ролью", "роль задаёт методику чистки")}
     </div>
     ${eps.length ? segBar(eps, (e) => e.span_days, "по времени") + segBar(eps, (e) => e.bytes, "по объёму") : ""}
+    ${epochTable(eps, c)}
     <h3>📈 Где менялась сцена</h3>
     <p class="muted">Чем ниже линия, тем меньше дни до и после этой точки похожи друг на друга. Нажмите на график, чтобы подставить дату в «Добавить границу». ${esc(SIM_HELP)}</p>
     ${simCurve(tl)}
@@ -655,14 +736,17 @@ async function pTimeline(name) {
 function epochCard(e, cam) {
   const rc = ROLE_COLOR[e.role] || ROLE_COLOR[""];
   return `<div class="epoch" style="--rc:${rc}">
-    <div class="ehead"><span class="num">${e.idx + 1}</span> <a href="#/epoch/${e.id}"><b>${esc(epName(e))}</b></a> ${roleBadge(e.role)}
+    <div class="ehead"><span class="num">${e.idx + 1}</span> <a href="#/epoch/${e.id}"><b>${esc(epName(e))}</b></a> ${roleBadge(e.role)} ${impBadge(e)}
+      ${e.inherited && e.zones.length ? '<span class="badge warn" title="Зоны скопированы из предыдущей части эпохи: откройте эпоху, посмотрите на её кадры, сдвиньте точки и нажмите «Зоны подходят»">🟡 зоны унаследованы</span>' : ""}
       ${e.role === "nursery" || e.no_cloud ? '<span class="badge warn" title="Кадры этой эпохи не уходят в облачный ИИ">🔒 без облака</span>' : ""}
       ${e.zones.length ? `<span class="badge" title="Нарисованные зоны">🗺️ зон: ${e.zones.length}</span>` : ""}
       ${e.draft ? `<span class="badge warn" title="ИИ предложил название, роль и зоны; ничего не применено, пока вы не откроете эпоху, не примете и не сохраните">🤖 не проверено</span>` : ""}</div>
     <div class="enums">
-      <span>📅 ${fday(e.start)} – ${fday(e.end)} <b>(${fdays(e.span_days)})</b></span>
-      <span>🎞️ ${int(e.clips)} клипов</span><span>💾 <b>${fb(e.bytes)}</b> (${pct(e.bytes, cam.bytes)} камеры)</span>
-      <span>📆 дней с записью: ${int(e.active_days)}</span><span>🖼️ кадров: ${int(e.frames)}</span></div>
+      <span>📅 ${fday(e.start)} – ${fday(e.end)}</span>
+      <span>⏱️ <b>${int(e.span_days)} дн.</b> <small class="muted">(${fdays(e.span_days)}; с записью ${int(e.active_days)})</small></span>
+      <span>🎞️ <b>${int(e.clips)} клипов</b> <small class="muted">(${pct(e.clips, cam.files)} камеры)</small></span>
+      <span>💾 <b>${fb(e.bytes)}</b> <small class="muted">(${pct(e.bytes, cam.bytes)})</small></span>
+      <span>🖼️ кадров: ${int(e.frames)}</span></div>
     <div class="thumbs">${e.samples.map((d) => `<a href="#/epoch/${e.id}"><img loading="lazy" src="${frameUrl(cam.id, d)}" alt="" title="${fday(d)}"></a>`).join("") || '<span class="muted">кадров нет</span>'}</div>
     ${e.note ? `<p class="muted">📝 ${esc(e.note)}</p>` : ""}
     <div class="toolbar quick">
@@ -692,9 +776,13 @@ async function pEpoch(arg) {
       ${kpi(fdays(e.span_days), "⏱️ длительность", `${fday(e.start)} – ${fday(e.end)}`)}
       ${kpi(int(e.clips), "🎞️ клипов", `дней с записью: ${int(e.active_days)}`)}
       ${kpi(fb(e.bytes), "💾 объём", `${pct(e.bytes, cam.bytes)} камеры`)}
+      ${kpi(`${IMPORTANCE[e.importance][0]} ${IMPORTANCE[e.importance][1]}`, "🎯 важность зон", `${pct(e.clips, cam.files)} клипов камеры`, e.importance === "high" ? "bad" : e.importance === "mid" ? "warn" : "dim")}
       ${kpi(int(e.frames), "🖼️ кадров", "по одному в день")}
       ${b ? kpi(f2(b.across), "📐 сходство на границе", simWord(b.across)[0] + `; соседних дней ${f2(b.adj)}`) : kpi("—", "📐 сходство на границе", "первая эпоха: границы в начале нет", "dim")}
     </div>
+    <div class="hint ${e.importance === "high" ? "bad" : e.importance === "mid" ? "warn" : ""}">${IMPORTANCE[e.importance][0]} <b>Эпоха ${IMPORTANCE[e.importance][1]}:</b> ${int(e.span_days)} дн. (с записью ${int(e.active_days)}), ${int(e.clips)} клипов, ${fb(e.bytes)} — ${pct(e.clips, cam.files)} клипов камеры. ${IMPORTANCE[e.importance][3]}.</div>
+    ${e.inherited && e.zones.length ? `<div class="hint warn">🟡 <b>Зоны унаследованы.</b> Эта эпоха начинается там, где в прежней разрезали период, и зоны, название и роль скопированы оттуда (камеру могли чуть сдвинуть). Выберите внизу кадры <b>из начала, середины и конца</b> этой эпохи, сдвиньте точки зон (режим «✋ двигать точки») или перерисуйте, затем нажмите «✅ Зоны подходят».
+      <div class="toolbar"><button class="primary" data-act="zchecked">✅ Зоны подходят</button><span class="muted">Пока не нажато, эпоха остаётся в списке «🎯 Что уточнить».</span></div></div>` : ""}
     <div class="cols">
       <div class="card">
         <label class="row"><span>🏷️ Название эпохи</span><input type="text" id="e-name" maxlength="80" value="${esc(e.name)}" placeholder="например: двор у ворот, ракурс B"><small>Только для вас; попадает в профиль <span class="mono">profiles/${esc(cam.name)}.toml</span>. Не используйте имена людей, если репозиторием делитесь.</small></label>
@@ -719,7 +807,11 @@ async function pEpoch(arg) {
           <span class="sep"></span>
           <label class="zk"><input type="radio" name="zmode" value="poly" checked> многоугольник (клики, Enter — замкнуть)</label>
           <label class="zk"><input type="radio" name="zmode" value="rect"> прямоугольник (тянуть мышью)</label>
+          <label class="zk" title="Тяните за углы уже нарисованных зон, чтобы подогнать их под кадр"><input type="radio" name="zmode" value="edit"> ✋ двигать точки</label>
         </div>
+        <div class="toolbar ztools"><span>Сдвинуть все зоны сразу (шаг 1 %):</span>
+          <button data-act="zshift" data-dx="-0.01" data-dy="0" title="Влево">◀</button><button data-act="zshift" data-dx="0.01" data-dy="0" title="Вправо">▶</button><button data-act="zshift" data-dx="0" data-dy="-0.01" title="Вверх">▲</button><button data-act="zshift" data-dx="0" data-dy="0.01" title="Вниз">▼</button>
+          <span class="muted">Если камера чуть сдвинулась: выберите кадр этой эпохи, сдвиньте всё, потом подправьте точки.</span></div>
         <div class="toolbar zai"><button data-act="zai" id="zai-btn" title="Один запрос по выбранному кадру: роль, название и зоны. Вы поправите и сохраните">🤖 ИИ предложит роль, название и зоны</button>
           <select id="zai-prov" title="Какая модель смотрит кадр"><option value="auto">авто: облако, если этой эпохе можно</option><option value="gemini">☁️ Gemini (≈ 2 с, доли цента)</option><option value="ollama">💻 Ollama на этом ПК (бесплатно, ≈ 5 мин)</option></select>
           <button data-ai="open" title="Что отправлено в модель и что пришло, время и стоимость">🔍 Что отправлено</button>
@@ -765,11 +857,21 @@ function wireEpochForm() {
   if (!box) return;
   const rel = (ev) => { const r = box.getBoundingClientRect(); return [Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)), Math.max(0, Math.min(1, (ev.clientY - r.top) / r.height))]; };
   let dragStart = null;
-  box.addEventListener("mousedown", (ev) => { if (EP.mode !== "rect" || ev.button !== 0) return; ev.preventDefault(); dragStart = rel(ev); EP.draft = [dragStart, dragStart, dragStart, dragStart]; zoneRedraw(); });
+  // "move points": the nearest corner of any zone (within 3.5 % of the frame) follows the mouse
+  let vertex = null;
+  const nearest = (p) => { let best = null, bd = 0.035; EP.zones.forEach((z, zi) => z.points.forEach((q, pi) => { const d = Math.hypot(q[0] - p[0], q[1] - p[1]); if (d < bd) { bd = d; best = [zi, pi]; } })); return best; };
+  box.addEventListener("mousedown", (ev) => {
+    if (ev.button !== 0) return;
+    if (EP.mode === "edit") { vertex = nearest(rel(ev)); if (vertex) ev.preventDefault(); return; }
+    if (EP.mode !== "rect") return;
+    ev.preventDefault(); dragStart = rel(ev); EP.draft = [dragStart, dragStart, dragStart, dragStart]; zoneRedraw();
+  });
   box.addEventListener("mousemove", (ev) => {
+    if (EP.mode === "edit" && vertex) { const p = rel(ev); EP.zones[vertex[0]].points[vertex[1]] = [Math.round(p[0] * 10000) / 10000, Math.round(p[1] * 10000) / 10000]; EP.dirty = true; zoneRedraw(); return; }
     if (EP.mode === "rect" && dragStart) { const p = rel(ev); EP.draft = [dragStart, [p[0], dragStart[1]], p, [dragStart[0], p[1]]]; zoneRedraw(); }
   });
   window.addEventListener("mouseup", () => {
+    if (vertex) { vertex = null; return; }
     if (!dragStart) return;
     const [a, , c] = EP.draft; dragStart = null;
     if (Math.abs(c[0] - a[0]) > 0.01 && Math.abs(c[1] - a[1]) > 0.01) zoneAdd(); else EP.draft = [];
@@ -796,9 +898,10 @@ function zoneRedraw() {
   const prop = EP.proposal ? EP.proposal.zones.map((z) => poly(z.points, ZONE_KIND[z.kind][0], true)).join("") : "";
   zaiBox();
   svg.innerHTML = EP.zones.map((z) => poly(z.points, ZONE_KIND[z.kind][0], false)).join("") + prop + (EP.draft.length ? (EP.mode === "rect" ? poly(EP.draft, ZONE_KIND[EP.kind][0], true) : `<polyline points="${EP.draft.map((p) => `${p[0] * 1000},${p[1] * 1000}`).join(" ")}" fill="none" stroke="${ZONE_KIND[EP.kind][0]}" stroke-width="2" vector-effect="non-scaling-stroke" stroke-dasharray="6 4"/>`) : "");
-  $("#zdots").innerHTML = EP.mode === "poly" ? EP.draft.map((p, i) => `<i class="dot ${i === 0 ? "first" : ""}" style="left:${p[0] * 100}%;top:${p[1] * 100}%;background:${ZONE_KIND[EP.kind][0]}"></i>`).join("") : "";
+  $("#zdots").innerHTML = EP.mode === "poly" ? EP.draft.map((p, i) => `<i class="dot ${i === 0 ? "first" : ""}" style="left:${p[0] * 100}%;top:${p[1] * 100}%;background:${ZONE_KIND[EP.kind][0]}"></i>`).join("")
+    : EP.mode === "edit" ? EP.zones.map((z) => z.points.map((p) => `<i class="dot" style="left:${p[0] * 100}%;top:${p[1] * 100}%;background:${ZONE_KIND[z.kind][0]}"></i>`).join("")).join("") : "";
   $("#zlist").innerHTML = EP.zones.length ? EP.zones.map((z, i) => `<div class="zitem"><i style="background:${ZONE_KIND[z.kind][0]}"></i><span>${ZONE_KIND[z.kind][1]} <small class="muted">(${z.points.length} точек)</small></span><button data-act="zkind" data-i="${i}" title="Сменить вид зоны">⇄</button><button data-act="zdel" data-i="${i}" title="Удалить зону">🗑</button></div>`).join("") + `<button data-act="zclear">🧹 Удалить все зоны</button>` : '<p class="muted">Зон пока нет.</p>';
-  $("#zhelp").textContent = EP.mode === "poly" ? (EP.draft.length ? `точек: ${EP.draft.length}${EP.draft.length >= 3 ? " — Enter или клик у первой точки замкнёт" : ""}` : "кликайте по углам области") : "зажмите кнопку мыши и тяните";
+  $("#zhelp").textContent = EP.mode === "edit" ? (EP.zones.length ? "тяните за точки (углы) зон; «Сохранить» запомнит" : "зон ещё нет") : EP.mode === "poly" ? (EP.draft.length ? `точек: ${EP.draft.length}${EP.draft.length >= 3 ? " — Enter или клик у первой точки замкнёт" : ""}` : "кликайте по углам области") : "зажмите кнопку мыши и тяните";
 }
 
 // ---- AI proposal of zones: shown dashed over the frame, nothing is saved until the user accepts and saves
@@ -967,6 +1070,15 @@ document.addEventListener("click", async (e) => {
       case "epselall": epSel = new Set(EPV.cameras.map((c) => c.name)); document.querySelectorAll("[data-epcam]").forEach((c) => (c.checked = true)); epSelInfo(); break;
       case "epselnone": epSel = new Set(); document.querySelectorAll("[data-epcam]").forEach((c) => (c.checked = false)); epSelInfo(); break;
       case "exportall": { const r = await api("/api/epochs/export", {}); $("#exportres").textContent = `✅ записано файлов: ${r.files} в ${r.dir}/`; break; }
+      case "zshift": {
+        const dx = Number(b.dataset.dx), dy = Number(b.dataset.dy), c = (v) => Math.round(Math.max(0, Math.min(1, v)) * 10000) / 10000;
+        EP.zones.forEach((z) => (z.points = z.points.map(([x, y]) => [c(x + dx), c(y + dy)])));
+        EP.dirty = true; zoneRedraw(); break;
+      }
+      case "zchecked": {
+        if (EP.dirty && !(await saveEpoch(false))) return;
+        await api(`/api/epoch/${EP.id}/zones_checked`, {}); toast("✅ зоны отмечены как проверенные"); await rerender(); break;
+      }
       case "econfirm": await api(`/api/epoch/${b.dataset.id}/confirm`, {}); toast("✅ граница подтверждена"); await rerender(); break;
       case "emerge":
         if (!confirm(`Убрать границу ${fday(Number(b.dataset.start))}? Эпоха сольётся с предыдущей.${b.dataset.touched === "1" ? "\n\n⚠️ У этой эпохи есть название, роль или зоны — они пропадут." : ""}`)) return;
