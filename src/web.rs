@@ -150,6 +150,7 @@ pub fn router(app: Shared) -> Router {
         .merge(crate::events_api::routes())
         .merge(crate::review_api::routes())
         .merge(crate::ailog_api::routes())
+        .merge(crate::pathway::routes())
         .merge(crate::stage_api::routes())
         .merge(crate::ai_api::routes())
         .merge(crate::ai_status::routes())

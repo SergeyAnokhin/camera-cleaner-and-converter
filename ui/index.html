@@ -8,30 +8,31 @@
 <script src="/uxsize.js"></script>
 </head>
 <body>
-<nav>
+<nav aria-label="Основное меню">
   <h1>🧹 camclean</h1>
   <a href="#/" data-nav="">🏠 Главная</a>
-  <a href="#/stages" id="navjob" title="Открыть экран идущего процесса">⏳ Идёт процесс</a>
-  <a href="#/cameras" data-nav="cameras">📷 Камеры</a>
-  <a href="#/decide" data-nav="decide">👀 Решить</a>
-  <a href="#/quarantine" data-nav="quarantine">🗑️ Корзина</a>
-  <details id="navmore">
-    <summary>⋯ Ещё</summary>
-    <a href="#/bridge" data-nav="bridge">🤝 Claude Code</a>
-    <a href="#/findings" data-nav="findings">🦊 Находки</a>
-    <a href="#/convert" data-nav="convert">🎞️ Конвертер</a>
-    <a href="#/monthly" data-nav="monthly">📅 Раз в месяц</a>
-    <a class="adv" href="#/review" data-nav="review">🔎 На проверку ИИ</a>
-    <a class="adv" href="#/learn" data-nav="learn">🧠 Обучение</a>
-    <a class="adv" href="#/stages" data-nav="stages">🧭 Этапы</a>
-    <a class="adv" href="#/guide" data-nav="guide">🗺️ Весь маршрут <span class="badge" id="gdnav"></span></a>
-    <a class="adv" href="#/archive" data-nav="archive">📊 Карта архива</a>
-  </details>
+  <a class="adv" href="#/epochs" data-nav="epochs">📍 Эпохи</a>
+  <a href="#/bridge/answers" data-nav="bridge">📥 Разобрать</a>
+  <a class="adv" href="#/decide" data-nav="decide">🧹 Чистка</a>
   <a href="#/settings" data-nav="settings">⚙️ Настройки</a>
+  <details id="navmore" class="adv">
+    <summary>🔧 Для опытных</summary>
+    <a href="#/cameras" data-nav="cameras">📷 Камеры (светофор)</a>
+    <a href="#/stages" data-nav="stages">🧭 Этапы (ручной запуск)</a>
+    <a href="#/convert" data-nav="convert">🎞️ Пережатие подробно</a>
+    <a href="#/quarantine" data-nav="quarantine">🗑️ Корзина</a>
+    <a href="#/findings" data-nav="findings">🦊 Находки</a>
+    <a href="#/review" data-nav="review">🔎 На проверку ИИ</a>
+    <a href="#/learn" data-nav="learn">🧠 Обучение</a>
+    <a href="#/monthly" data-nav="monthly">📅 Раз в месяц</a>
+    <a href="#/archive" data-nav="archive">📊 Карта архива</a>
+  </details>
   <div class="sp"></div>
   <small id="ver">версия M6</small>
 </nav>
 <div class="main">
+  <div id="pathbar" role="region" aria-label="Путь: где мы и что дальше"></div>
+  <div id="pathtabs"></div>
   <div id="jobbar"></div>
   <div id="view">Загрузка…</div>
 </div>

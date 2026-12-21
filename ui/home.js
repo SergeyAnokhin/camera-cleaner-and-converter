@@ -1,61 +1,44 @@
 "use strict";
-// camclean web UI: "Главная" (what to do next, four phases, what waits for you, the result)
-// and "Решить" (everything that waits for a yes / no). Reads the guide state (guide.js: gdLoad, gdCompute,
-// gdStepTarget, gdNavigate, gdShow, gdSkipAdd); changes nothing on the share and nothing in the data.
-// Loaded before app.js; uses api, esc, int, fb, pct, kpi, totals, OV, view, $, m2Top of app.js / m2.js.
+// camclean web UI: "Главная" = the Path (the scheme of ten steps, the current step big, what waits for you)
+// and "Чистка" (the blocks of junk that wait for a yes, the quarantine link).
+// The state comes from the server (guide.js: ptLoad, ptStatus, ptGo); this file changes nothing on the share and nothing in the data.
+// Loaded before app.js; uses api, esc, int, fb, pct, totals, OV, view, $, m2Top of app.js / m2.js.
 
-// six guide phases collapse into four words the user keeps in mind
-const HM_PHASES = [
-  { id: "cams", ic: "📷", name: "Камеры", hint: "описать один раз", from: ["A", "B"] },
-  { id: "find", ic: "⚙️", name: "Поиск", hint: "машина работает сама", from: ["C"] },
-  { id: "decide", ic: "👀", name: "Решение", hint: "вы смотрите кадры", from: ["D"], href: "#/decide" },
-  { id: "pack", ic: "🎞️", name: "Пережатие", hint: "после чистки", from: ["E"] },
-];
-
-function hmPhaseRows(G) {
-  return HM_PHASES.map((p) => {
-    const ph = G.phases.filter((x) => p.from.includes(x.id));
-    const doneN = ph.reduce((a, x) => a + x.doneN, 0), total = ph.reduce((a, x) => a + x.total, 0);
-    return { ...p, doneN, total, current: ph.some((x) => x.current), done: total > 0 && doneN === total };
-  });
+function hmNode(s, cur) {
+  const [ic, w] = PT_ST[s.status] || PT_ST.todo;
+  return `<li class="pt-node st-${s.status} ${cur ? "cur" : ""}"><button type="button" data-pt="go" data-id="${s.id}" ${cur ? 'aria-current="step"' : ""} aria-label="Шаг ${s.n}: ${esc(PT_SHORT[s.id])}, ${w}">
+    <span class="pt-num">${s.n}</span><span class="pt-ic" aria-hidden="true">${ic}</span><b>${esc(PT_SHORT[s.id])}</b><small>${w}</small></button></li>`;
 }
 
-function hmNextCard(G) {
-  const s = G.cur;
+function hmScheme(S) {
+  return `<ol class="pt-scheme" aria-label="Схема Пути">${S.steps.map((s) => hmNode(s, S.current === s.n)).join("")}</ol>`;
+}
+
+function hmCurrent(S) {
+  const s = ptCur(S);
   if (!s) {
     return `<div class="hm-next ok"><div class="hm-big">🏁</div><div class="hm-body">
-      <div class="hm-eyebrow">Основной путь пройден</div>
-      <h3>Всё готово. Дальше — раз в месяц</h3>
+      <div class="hm-eyebrow">Все шаги Пути готовы</div>
+      <h3>Дальше — раз в месяц</h3>
       <p class="hm-why">Новые записи разбираются по тем же правилам, без повторной настройки.</p>
-      <div class="toolbar"><a class="btn primary" href="#/monthly">📅 Открыть «Раз в месяц»</a></div></div></div>`;
+      <div class="toolbar"><a class="btn primary" href="#/monthly">📅 Открыть «Раз в месяц»</a></div>${ptSkippedHtml(S)}</div></div>`;
   }
-  const phase = G.phases.find((p) => p.id === s.ph);
-  return `<div class="hm-next"><div class="hm-big">${s.ic}</div><div class="hm-body">
-    <div class="hm-eyebrow">Дальше по порядку${phase ? ` · ${phase.ic} ${esc(phase.name)}` : ""} · ⏱ ${esc(s.time)}</div>
-    <h3>${esc(s.t)}</h3>
-    <p class="hm-why">${s.why}</p>
-    ${s.noteText ? `<p class="hm-note">${esc(s.noteText)}</p>` : ""}
-    <div class="toolbar">
-      <button class="primary hm-go" data-hm="go" data-id="${s.id}">Начать →</button>
-      ${s.spots && s.spots.length ? `<button data-hm="show" data-id="${s.id}">👉 Показать, куда нажимать</button>` : ""}
-      <button data-hm="skip" data-id="${s.id}" title="Отложить этот шаг: вернётесь к нему позже">⏭ Не сейчас</button>
-    </div></div></div>`;
+  return `<div class="hm-next"><div class="hm-big" aria-hidden="true">${s.ic}</div><div class="hm-body">
+    <div class="hm-eyebrow">Шаг ${s.n} из ${S.total}</div>
+    <h3>${esc(s.title)}</h3>
+    <p class="hm-status">${ptStatus(s)} <span>${esc(s.reason)}</span></p>
+    <p class="hm-why">${esc(s.why)}</p>
+    ${ptPromptHtml(s)}
+    <div class="toolbar"><button type="button" class="primary hm-go" data-pt="go" data-id="${s.id}">${ptGoLabel(s)}</button>${ptSkipHtml(s)}</div>
+    ${ptSkippedHtml(S)}</div></div>`;
 }
 
-function hmWaiting(S, pk) {
-  const b = OV.blocks, items = [];
-  const got = (pk || []).filter((p) => p.state === "answered");
-  if (got.length) items.push({ ic: "📥", n: int(got.length), what: got.length === 1 ? "ответ Claude Code ждёт разбора" : "ответов Claude Code ждут разбора", extra: "посмотреть и принять в черновики", href: "#/bridge" });
-  if (S) {
-    const cq = cfQueue(S);
-    if (cq.length) items.push({ ic: "✅", n: int(cq.length), what: "пунктов разметки ждут вашего «да»", extra: "границы, роли, зоны: ИИ предлагает, вы подтверждаете", href: "#/confirm" });
-    const m = cmModel(S).filter((x) => x.status.id === "setup");
-    if (m.length) items.push({ ic: "🛠️", n: int(m.length), what: m.length === 1 ? "камере нужна разметка" : "камерам нужна разметка", extra: "эпохи, роли или зоны", href: "#/cameras" });
-  }
-  if (b.proposed.blocks) items.push({ ic: "🗂️", n: int(b.proposed.blocks), what: "блоков мусора ждут вашего решения", extra: `${fb(b.proposed.bytes)} можно освободить`, href: "#/decide" });
-  if (b.findings.unsure) items.push({ ic: "❓", n: int(b.findings.unsure), what: "спорных клипов: человек или зверь?", extra: "детектор не уверен", href: "#/findings" });
-  if (!items.length) return `<p class="muted">✅ Сейчас от вас ничего не требуется.</p>`;
-  return `<div class="hm-wait">${items.map((x) => `<a class="hm-w" href="${x.href}"><span class="hm-wi">${x.ic}</span><b>${x.n}</b><span>${x.what}</span><small class="muted">${x.extra}</small></a>`).join("")}</div>`;
+// what else waits for the user (not the current step: that one is big above), at most three
+function hmWaiting(S) {
+  const cur = ptCur(S);
+  const items = S.steps.filter((s) => (!cur || s.id !== cur.id) && (s.status === "you" || s.status === "claude" || s.status === "working"));
+  if (!items.length) return `<p class="muted">✅ Больше ничего не ждёт.</p>`;
+  return `<div class="hm-wait">${items.slice(0, 3).map((s) => `<a class="hm-w" href="${esc(s.hash)}" data-pt="go" data-id="${s.id}"><span class="hm-wi" aria-hidden="true">${s.ic}</span><b>${esc(PT_SHORT[s.id])}</b><span>${ptStatus(s)}</span><small class="muted">${esc(s.reason)}</small></a>`).join("")}</div>${items.length > 3 ? `<p class="muted">… и ещё ${items.length - 3}: они на схеме выше.</p>` : ""}`;
 }
 
 function hmFunnel() {
@@ -80,57 +63,33 @@ async function hmFeed() {
   return `<ul class="hm-feed">${ev.map((e) => `<li><span class="hm-fi">${e.ic}</span><span class="hm-ft">${esc(e.text)}</span><small class="muted">${ftime(e.at)}</small></li>`).join("")}</ul>`;
 }
 
-async function hmPackages() { try { return (await api("/api/exchange/list")).packages; } catch (e) { return []; } }
-
 async function pHome() {
-  view.innerHTML = `<h2>🏠 Главная</h2><p class="muted">Читаю состояние программы…</p>`;
-  const S = await gdLoad(true), G = gdCompute(S), pk = await hmPackages(), feed = await hmFeed();
+  view.innerHTML = `<h2>🏠 Путь</h2><p class="muted">Читаю состояние…</p>`;
+  const S = await ptLoad(true);
   let R = null;
   try { R = await api("/api/stage/resume"); } catch (e) { /* optional */ }
-  const rows = hmPhaseRows(G);
+  const feed = OV.cameras.length ? await hmFeed() : "";
   view.innerHTML = `
-    <h2>🏠 Главная</h2>
+    <h2>🏠 Путь</h2>
     ${resumeCardHtml(R)}
-    ${hmNextCard(G)}
-    <div class="hm-phases">${rows.map((p, i) => `${i ? '<span class="hm-arr">→</span>' : ""}<${p.href ? `a href="${p.href}"` : "div"} class="hm-ph ${p.done ? "done" : ""} ${p.current ? "cur" : ""}">
-      <i class="gd-ring hm-ring" style="--p:${p.total ? (100 * p.doneN) / p.total : 0}"><b>${p.done ? "✅" : p.ic}</b></i>
-      <span class="hm-pn">${p.name}</span><small class="muted">${p.hint}</small><small class="adv muted">${p.doneN} из ${p.total}</small></${p.href ? "a" : "div"}>`).join("")}</div>
-    <h3>👀 Ждёт вас</h3>
-    ${OV.cameras.length ? hmWaiting(S, pk) : `<p class="muted">Сначала нужно проиндексировать архив.</p>`}
-    <h3>🏁 Итог</h3>
-    ${OV.cameras.length ? hmFunnel() : ""}
-    <h3>🕘 Что сделано</h3>
-    ${feed}
-    <p class="adv"><a href="#/archive">🗺️ Карта архива (подробные числа)</a> · <a href="#/guide">🧭 Весь маршрут (${G.doneN} из ${G.total})</a></p>`;
+    ${hmScheme(S)}
+    ${hmCurrent(S)}
+    <h3>👤 Ждёт вас</h3>
+    ${hmWaiting(S)}
+    ${OV.cameras.length ? `<details class="hm-more"><summary>🏁 Итог и что сделано</summary>${hmFunnel()}<h3>🕘 Что сделано</h3>${feed}</details>` : ""}`;
+  ptRenderBar();
 }
 
+// "Чистка": the blocks of junk, then the way to the quarantine (the junk goes there, nothing is erased at once)
 async function pDecide() {
   const b = OV.blocks;
   view.innerHTML = `
-    <h2>👀 Решить</h2>
-    <p class="sub">Всё, что ждёт вашего «да» или «нет». Сначала самые тяжёлые блоки: они освобождают больше места.</p>
-    ${OV.cameras.length ? hmWaiting() : ""}
+    <h2>🧹 Чистка</h2>
+    <p class="sub">Блоки мусора ждут вашего «да» или «нет». Сначала самые тяжёлые: они освобождают больше места.</p>
+    <div class="hm-fun-one">${b.proposed.blocks ? `<b>${int(b.proposed.blocks)}</b> блоков · ${fb(b.proposed.bytes)} можно освободить` : `<span class="muted">Блоков, которые ждут решения, нет.</span>`}
+      ${b.quarantine.batches ? ` · <a href="#/quarantine">🗑️ Корзина: ${int(b.quarantine.batches)} ${b.quarantine.batches === 1 ? "пакет" : "пакетов"}</a>` : ` · <a href="#/quarantine">🗑️ Корзина</a>`}</div>
     <h3>🗂️ Блоки мусора</h3>
     <div id="topblocks"><p class="muted">Загрузка…</p></div>`;
   if (b.proposed.blocks || b.quarantine.batches) m2Top("topblocks", null, 10).catch(() => {});
-  else $("#topblocks").innerHTML = '<p class="muted">Пока нет. Блоки появятся после шага «Поиск»: <a href="#/">вернуться на Главную</a>.</p>';
+  else $("#topblocks").innerHTML = '<p class="muted">Пока нет. Блоки появятся после анализа: откройте <a href="#/">Путь</a> и нажмите «Перейти ▶».</p>';
 }
-
-document.addEventListener("click", async (e) => {
-  const b = e.target.closest("[data-hm]");
-  if (!b) return;
-  e.preventDefault();
-  const id = b.dataset.id;
-  if (b.dataset.hm === "show") { await gdShow(id); return; }
-  const S = await gdLoad(false), G = gdCompute(S), st = G.steps.find((x) => x.id === id);
-  if (!st) return;
-  if (b.dataset.hm === "go") {
-    if (["bounds", "roles", "zones"].includes(st.id)) { location.hash = "#/confirm"; return; }
-    const tg = await gdStepTarget(st, S);
-    if (tg) gdNavigate(tg); else location.hash = st.fallback || "#/stages";
-  } else if (b.dataset.hm === "skip") {
-    gdSkipAdd("s:" + st.id, { kind: "step", step: st.id, t: `${st.ic} ${st.t}` });
-    toast("⏭ Отложено: найдёте в 🧭 Гиде, блок «Отложено».");
-    pHome();
-  }
-});

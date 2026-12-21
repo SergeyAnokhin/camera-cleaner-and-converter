@@ -36,6 +36,7 @@ mod monthly;
 mod monthly_api;
 mod motion;
 mod mp4fix;
+mod pathway;
 mod pic;
 mod profiles;
 mod providers;

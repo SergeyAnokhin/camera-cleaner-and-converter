@@ -132,7 +132,7 @@ function anList() {
   const cards = f.cards.filter(want);
   let html = "";
   if (!f.cards.length && !f.decided.length) {
-    html = `<div class="hm-next ok"><div class="hm-big">📭</div><div class="hm-body"><h3>Ответов на разбор нет</h3><p class="hm-why">Когда Claude Code запишет <span class="mono">result.json</span> в папку пакета, карточки появятся здесь. Пакеты готовятся на экране <a href="#/bridge">🤝 Claude Code</a>.</p></div></div>`;
+    html = `<div class="hm-next ok"><div class="hm-big">📭</div><div class="hm-body"><h3>Ответов на разбор нет</h3><p class="hm-why">Когда Claude Code запишет <span class="mono">result.json</span> в папку пакета, карточки появятся здесь. Пакеты готовятся на вкладке <a href="#/bridge">📤 Пакеты</a>.</p></div></div>`;
   } else if (!cards.length) {
     html = `<p class="muted">По этому фильтру карточек нет.</p>`;
   } else {
@@ -165,7 +165,7 @@ async function anLoad(keepOpen) {
 async function pAnswers() {
   await ensureRoles();
   view.innerHTML = `<h2>📥 Разобрать ответы Claude</h2>
-    <p class="sub">Одна лента: по каждой границе и эпохе видно «было → станет». Откройте карточку или отметьте ✓/✕, потом «Принять просмотренное». Перед пачкой программа делает копию, пачку можно откатить. <a href="#/bridge">← к пакетам</a></p>
+    <p class="sub">Одна лента: по каждой границе и эпохе видно «было → станет». Откройте карточку или отметьте ✓/✕, потом «Принять просмотренное». Перед пачкой программа делает копию, пачку можно откатить.</p>
     <div id="anneed"></div><div id="anhead"><p class="muted">Читаю ответы…</p></div><div id="anlast"></div><div id="anlist"></div>`;
   try { await anLoad(false); } catch (er) { $("#anhead").innerHTML = `<div class="hint bad">❌ Не удалось прочитать ответы: ${esc(er.message)}</div>`; }
 }

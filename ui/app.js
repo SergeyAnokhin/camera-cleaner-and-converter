@@ -144,21 +144,13 @@ function totals(cams = OV.cameras) {
 const kpi = (v, label, extra = "", cls = "") => `<div class="kpi ${cls}"><b>${v}</b><span>${label}</span>${extra ? `<em>${extra}</em>` : ""}</div>`;
 
 // ---------- job bar ----------
-// The bar is a link to the screen where the running job can be watched; the same link sits in the menu
-// («⏳ Идёт процесс»), so the way there does not depend on the simple / full mode.
+// The bar is a link to the screen where the running job can be watched.
 function renderJobBar() {
   renderJobBarBody();
-  const bar = $("#jobbar"), on = bar.classList.contains("on"), nav = $("#navjob");
+  const bar = $("#jobbar"), on = bar.classList.contains("on");
   const to = on ? jobBarTarget() : "";
   bar.dataset.to = to;
   bar.title = on ? "Нажмите на панель, чтобы открыть экран процесса" : "";
-  if (nav) {
-    nav.classList.toggle("on", on);
-    if (on) {
-      nav.href = to;
-      nav.classList.toggle("active", currentRoute().page === to.replace(/^#\//, "").split("/")[0]);
-    }
-  }
 }
 
 document.addEventListener("click", (e) => {
@@ -225,10 +217,10 @@ function currentRoute() {
 
 async function render() {
   const { page, arg } = currentRoute();
-  document.querySelectorAll("nav a[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === (page === "overview" ? "" : page === "camera" ? "archive" : page === "epoch" || page === "epochs" || page === "confirm" ? "cameras" : page === "block" ? "decide" : page)));
+  document.querySelectorAll("nav a[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === (page === "overview" ? "" : page === "camera" ? "archive" : page === "epoch" || page === "epochs" ? "epochs" : page === "confirm" ? "bridge" : page === "block" ? "decide" : page)));
   try {
     await loadOverview();
-    const pages = { overview: pHome, cameras: pCams, confirm: pConfirm, bridge: pBridge, archive: pOverview, decide: pDecide, stages: pStages, camera: pCamera, block: pBlock, quarantine: pQuarantine, findings: pFindings, review: pReview, epochs: (a) => (a ? pTimeline(a) : pEpochs()), epoch: pEpoch, learn: pLearn, convert: pConvert, monthly: pMonthly, guide: pGuide, settings: pSettings };
+    const pages = { overview: pHome, cameras: pCams, confirm: pConfirm, bridge: pBridge, archive: pOverview, decide: pDecide, stages: pStages, camera: pCamera, block: pBlock, quarantine: pQuarantine, findings: pFindings, review: pReview, epochs: (a) => (a ? pTimeline(a) : pEpochs()), epoch: pEpoch, learn: pLearn, convert: pConvert, monthly: pMonthly, guide: () => { location.hash = "#/"; }, settings: pSettings };
     await (pages[page] || pOverview)(arg);
     if (page === "archive" && OV.cameras.length) m6OverviewNote();
     uxNavSync();
@@ -455,7 +447,7 @@ async function pStages() {
     <div class="card" id="epbox"></div>
     <h3>▶️ Разведка зон: улики для рисования зон и доля срабатываний</h3>
     <div class="card" id="zsbox">Загрузка…</div>
-    <div data-readiness></div>
+    <details class="set-d"><summary>🔎 Что не доделано перед анализом</summary><div data-readiness></div></details>
     <h3>▶️ Анализ эпох с ролью: профиль → движение → люди и звери → блоки</h3>
     <div class="card" id="m2box">Загрузка…</div>
     <h3>▶️ Этап 7: 🤖 ИИ для спорного (Ollama → облако по бюджету)</h3>
@@ -496,7 +488,7 @@ async function renderStagesLive(first) {
   }
 }
 
-// ---- guide page: see guide.js (pGuide, coach, spotlight)
+// ---- the guide "Путь": see guide.js (strip on top of every screen) and home.js (the scheme on Home)
 
 // ---- settings page
 async function pSettings() {
@@ -518,13 +510,13 @@ async function pSettings() {
       <label class="row"><span><input type="checkbox" id="s-autopurge" ${s.auto_purge ? "checked" : ""}> 🔥 Удалять пакеты автоматически по истечении срока карантина (только боевой режим)</span><small>Выключено по умолчанию: тогда окончательное удаление — только вручную, с вводом слова.</small></label>
       <div class="toolbar"><button class="primary" data-act="savesettings">💾 Сохранить</button>${gdFlowBtns({ save: "settings" })}<span id="saveres" class="muted"></span></div>
     </div>
-    <h3>🎞️ Конвертер H.265</h3>
-    <div class="card" style="max-width:720px" id="cvset">Загрузка…</div>
-    <h3>🤖 ИИ для спорного</h3>
+    <details class="set-d"><summary>🎞️ Конвертер H.265</summary>
+    <div class="card" style="max-width:720px" id="cvset">Загрузка…</div></details>
+    <details class="set-d"><summary>🤖 ИИ для спорного</summary>
     <div data-aistatus style="max-width:720px"></div>
-    <div class="card" style="max-width:720px" id="aiset">Загрузка…</div>
-    <h3>💾 Резервная копия</h3>
-    <div class="card" style="max-width:920px" id="bkset">Загрузка…</div>
+    <div class="card" style="max-width:720px" id="aiset">Загрузка…</div></details>
+    <details class="set-d"><summary>💾 Резервная копия</summary>
+    <div class="card" style="max-width:920px" id="bkset">Загрузка…</div></details>
     <p class="muted">Игнорируются папки: ${s.ignore_dirs.map((d) => `<span class="mono">${esc(d)}</span>`).join(", ")}. Окно интерфейса слушает только ${esc(s.listen)}; база: <span class="mono">${esc(s.db)}</span>; кэш кадров: <span class="mono">${esc(s.cache)}</span>; профили эпох: <span class="mono">${esc(s.profiles)}</span> (в git не идут).</p>`;
   await aiSettingsLoad();
   await m6SettingsLoad();
@@ -574,7 +566,8 @@ async function pEpochs() {
   const t = cams.reduce((a, c) => ({ days: a.days + c.days, ok: a.ok + c.frames_ok, bad: a.bad + c.frames_failed, todo: a.todo + c.todo, ep: a.ep + c.epochs, bounds: a.bounds + Math.max(c.epochs - 1, 0), conf: a.conf + c.confirmed, bytes: a.bytes + c.bytes }), { days: 0, ok: 0, bad: 0, todo: 0, ep: 0, bounds: 0, conf: 0, bytes: 0 });
   view.innerHTML = `
     <h2>📍 Эпохи камер</h2>
-    <p class="sub">Эпоха — период, когда камера стояла в одном месте. Методика чистки, маски и зоны привязаны к эпохе, а не к имени камеры.</p>
+    <p class="sub">Эпоха — период, когда камера стояла в одном месте. Методика чистки, маски и зоны привязаны к эпохе, а не к имени камеры. <a href="#/cameras">📷 Светофор камер →</a></p>
+    ${gdDeferredHtml()}
     <div class="hint">💡 <b>Что здесь и что делать.</b> Программа берёт по одному кадру в день, сравнивает соседние дни и предлагает границы эпох. Дальше вы <b>открываете камеру</b>, смотрите кадры по обе стороны каждой границы и числа сходства, подтверждаете или двигаете границу, называете эпоху и выбираете роль (детская, сад, курятник…). Для сада и курятника можно нарисовать зоны. Кадры берутся этапом «Эпохи» (<a href="#/stages">🧭 Этапы</a>); он читает шару и ничего не меняет.</div>
     ${d.ffmpeg.ok ? "" : `<div class="hint bad">❌ ${esc(d.ffmpeg.error)}. Установите ffmpeg или укажите путь в <a href="#/settings">Настройках</a>.</div>`}
     ${t.todo ? `<div class="hint warn">⏳ Кадров ещё нужно взять: ${int(t.todo)} (≈ ${fdur((t.todo * d.frame_secs) / Math.max(OV.workers, 1))} при ${OV.workers} потоках). Запуск — на экране <a href="#/stages">🧭 Этапы</a>; пока можно работать с тем, что уже готово.</div>` : ""}
@@ -817,7 +810,7 @@ async function pEpoch(arg) {
     <p><a href="#/epochs/${encodeURIComponent(cam.name)}">← ${esc(cam.name)}: лента эпох</a>${d.prev ? ` · <a href="#/epoch/${d.prev.id}">⬅️ предыдущая</a>` : ""}${d.next ? ` · <a href="#/epoch/${d.next.id}">следующая ➡️</a>` : ""}</p>
     <h2>✏️ ${esc(epName(e))} <small class="muted">эпоха ${e.idx + 1} из ${d.count}</small></h2>
     <p class="sub">${esc(cam.name)} · ${fday(e.start)} – ${fday(e.end)}</p>
-    <div class="hint">💡 <b>Что делать.</b> 1) Проверьте по кадрам ниже, что это одна и та же сцена. 2) Дайте название и выберите роль — от роли зависит методика чистки (<a href="#/guide">гид</a>, docs/methods.md). 3) Для сада, двора, курятника нарисуйте зоны: <b>зелёные</b> — где реально ходят люди и звери (дорожка, земля), <b>оранжевые</b> — где бывает только шум (листва, небо, окно). 4) Нажмите «Сохранить».</div>
+    <div class="hint">💡 <b>Что делать.</b> 1) Проверьте по кадрам ниже, что это одна и та же сцена. 2) Дайте название и выберите роль — от роли зависит методика чистки (docs/methods.md). 3) Для сада, двора, курятника нарисуйте зоны: <b>зелёные</b> — где реально ходят люди и звери (дорожка, земля), <b>оранжевые</b> — где бывает только шум (листва, небо, окно). 4) Нажмите «Сохранить».</div>
     <div class="kpis">
       ${kpi(fdays(e.span_days), "⏱️ длительность", `${fday(e.start)} – ${fday(e.end)}`)}
       ${kpi(int(e.clips), "🎞️ клипов", `дней с записью: ${int(e.active_days)}`)}

@@ -238,7 +238,7 @@ async function pBridge(arg) {
   await ensureRoles();
   BR.open = null; BR.sel = new Set(); BR.roleless = false; BR.bsel = new Set();
   view.innerHTML = `
-    <h2>🤝 Claude Code</h2>
+    <h2>📤 Пакеты для Claude Code</h2>
     <p class="sub">Приложение готовит пакет с заданием и кадрами, <b>отдельный чат Claude Code</b> его разбирает, а ответ возвращается сюда на ваше подтверждение.</p>
     <div class="br-flow"><span>📤 Пакет</span><i>→</i><span>🟣 Claude Code</span><i>→</i><span>📥 Ответ в файле</span><i>→</i><span>✅ Вы подтверждаете</span></div>
     <div id="branswers"></div>

@@ -1,5 +1,6 @@
 "use strict";
-// camclean web UI: "what is not finished before the analysis" panel on the Stages screen.
+// camclean web UI: "what is not finished before the analysis" panel (a folded card on the Stages screen; the steps of the Path
+// are computed by the server, src/pathway.rs, this panel only explains the details behind them).
 // A <div data-readiness></div> is filled by itself (also after the screen redraws). Reads state only.
 // Loaded after aistatus.js; uses api, esc, $, OV, fb, int, fday from app.js. Prefix rd*.
 
