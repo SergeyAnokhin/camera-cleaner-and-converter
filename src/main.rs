@@ -5,6 +5,7 @@ mod ai_api;
 mod ai_status;
 mod ailog;
 mod ailog_api;
+mod alarm;
 mod analysis;
 mod backup;
 mod backup_api;
@@ -47,6 +48,7 @@ mod timeparse;
 mod web;
 mod yolo;
 mod zones_api;
+mod zonescout;
 mod zonesuggest;
 
 use std::env;

@@ -106,7 +106,7 @@ pub struct Zones {
     pub has_clear: bool,
 }
 
-fn point_in(poly: &[[f64; 2]], x: f64, y: f64) -> bool {
+pub(crate) fn point_in(poly: &[[f64; 2]], x: f64, y: f64) -> bool {
     let mut inside = false;
     let mut j = poly.len() - 1;
     for i in 0..poly.len() {

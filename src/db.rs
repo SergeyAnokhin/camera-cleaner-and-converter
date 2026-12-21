@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use std::path::Path;
 
 /// Current schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE cameras (
@@ -529,6 +529,36 @@ CREATE TABLE IF NOT EXISTS boundary_drafts (
 ) WITHOUT ROWID;
 ";
 
+/// Zone scouting ("Разведка зон") and the share of alarms: what the stage found in sampled daytime clips of an
+/// epoch. `scout_clips` keeps one row per clip (the 32x18 map of where it moved, and the bit-packed 320x180 masks
+/// the evidence is rebuilt from, so a stopped run continues and the maps can be redone without the video);
+/// `zone_evidence` keeps the result per epoch. Additive only.
+const SCHEMA_V15: &str = "
+CREATE TABLE IF NOT EXISTS scout_clips (
+  epoch_id INTEGER NOT NULL,
+  path TEXT NOT NULL,                     -- as in files.path
+  ts INTEGER NOT NULL,
+  state INTEGER NOT NULL,                 -- 1 = ok, 2 = unreadable (not retried)
+  pairs INTEGER NOT NULL DEFAULT 0,       -- frame pairs that counted (flashes left out)
+  map BLOB,                               -- 32x18 u8: share of the pairs in which the cell moved, 0..255
+  pc BLOB,                                -- 320x180 bits: the pixel moved in >= 15 % of the pairs
+  bb BLOB,                                -- 320x180 bits: the pixel lay in a moving block at some moment
+  at INTEGER NOT NULL,
+  PRIMARY KEY (epoch_id, path)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS zone_evidence (
+  epoch_id INTEGER NOT NULL,
+  window TEXT NOT NULL,                   -- the span of days the evidence is about: '<first>..<last>'
+  noise BLOB NOT NULL,                    -- 160x90 u8, 255 = permanent noise (leaves, glare, time stamp)
+  walk BLOB NOT NULL,                     -- 160x90 u8, 255 = people / animals walk here
+  clips_used INTEGER NOT NULL,
+  yolo_points INTEGER NOT NULL,           -- footprints of moving people / animals the detector found in the span
+  at INTEGER NOT NULL,
+  PRIMARY KEY (epoch_id, window)
+) WITHOUT ROWID;
+ALTER TABLE epoch_drafts ADD COLUMN expected_alarm REAL;   -- the share of alarms the AI expects with its zones
+";
+
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -592,6 +622,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         }
         if v < 14 {
             conn.execute_batch(SCHEMA_V14)?;
+        }
+        if v < 15 {
+            conn.execute_batch(SCHEMA_V15)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
     })();

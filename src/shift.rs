@@ -40,8 +40,8 @@ pub const ROT_STEP_DEG: f32 = 0.5;
 /// A chain has at most this many frames per epoch (even sampling).
 pub const CHAIN_MAX: usize = 150;
 /// Corners masked out: share of the height and of the width taken by each corner.
-const CORNER_H: f32 = 0.16;
-const CORNER_W: f32 = 0.34;
+pub const CORNER_H: f32 = 0.16;
+pub const CORNER_W: f32 = 0.34;
 /// Weight of the middle of the frame.
 const CENTRE_WEIGHT: f32 = 0.15;
 /// A gradient map this flat has nothing to match (black frame, covered lens).

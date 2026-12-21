@@ -117,6 +117,15 @@ function cfFrameDay(d, e) {
   return list.length ? list[Math.floor(list.length / 2)].day : null;
 }
 
+// "before → after": the share of alarms with the epoch's own zones and with the draft's (counted by the app from the scouting maps)
+function cfAlarmHtml(e, dr) {
+  const a = dr.alarm_after, b = e.alarm;
+  if (!a || a.share == null) return `<p class="muted cf-alarm">🚦 Доля срабатываний: нет данных. Её считает этап «🔭 Разведка зон» (<a href="#/stages">Этапы</a>).${dr.expected_alarm != null ? ` По оценке Claude ≈ ${alPct(dr.expected_alarm)}.` : ""}</p>`;
+  const [ic, cls] = AL_LIGHT[a.light] || AL_LIGHT.none;
+  return `<div class="cf-alarm"><b>🚦 Срабатывания:</b> ${b && b.share != null && (e.zones || []).length ? `${alPct(b.share)} → ` : ""}<span class="badge ${cls}">${ic} ${alPct(a.share)}</span> <span class="muted">${esc(AL_TEXT[a.light])}; цель ≤ 15 %${dr.expected_alarm != null ? `; Claude ожидал ≈ ${alPct(dr.expected_alarm)}` : ""}</span>
+    ${a.light === "red" || a.light === "bad" ? '<br><small class="muted">Зона слишком широкая или это улица / листва: откройте «✏️ Поправить» и сузьте её до дорожки.</small>' : ""}</div>`;
+}
+
 function cfRenderRole(item, d, e) {
   const dr = e.draft, cam = d.camera, day = cfFrameDay(d, e);
   const role = (CF.cur && CF.cur.role !== undefined ? CF.cur.role : null) ?? (e.role || (dr && dr.role) || "");
@@ -135,6 +144,7 @@ function cfRenderRole(item, d, e) {
         <label class="row"><span>🎭 Роль</span><select id="cf-role"><option value="">— выберите —</option>${ROLES.map((r) => `<option value="${r.id}" ${r.id === role ? "selected" : ""}>${r.emoji} ${r.label}</option>`).join("")}</select>
           <small>${esc(roleOf(role).text || "")}</small></label>
         <label class="row"><span>🏷️ Название</span><input type="text" id="cf-name" maxlength="60" value="${esc(CF.cur.name !== undefined ? CF.cur.name : e.name || (dr && dr.name) || "")}" placeholder="например: двор, вид на грядки"></label>
+        ${wantZones && dr && dr.zones.length ? cfAlarmHtml(e, dr) : ""}
         ${wantZones ? `<p class="cf-leg"><i style="background:${CF_KIND.plausible}"></i> ходят люди или звери &nbsp; <i style="background:${CF_KIND.noise}"></i> только шум${zones.length ? ` · зон: ${zones.length}` : ' · <span class="muted">зон пока нет</span>'}</p>` : ""}
       </div></div>
     <div class="toolbar cf-btns">

@@ -1,7 +1,7 @@
 //! HTTP handlers of the epochs stage and the epoch screens.
 
 use crate::web::{bad, internal, with_db, ApiErr, ApiResult, Shared};
-use crate::{db, epochs, profiles};
+use crate::{alarm, db, epochs, profiles, zonescout};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -28,6 +28,9 @@ pub fn routes() -> Router<Shared> {
         .route("/api/epochs/camera/{name}/shift", post(shift_boundaries))
         .route("/api/epoch/{id}", get(detail).post(update))
         .route("/api/epoch/{id}/zones", get(zones_of))
+        .route("/api/epoch/{id}/alarm", get(alarm_of))
+        .route("/api/epoch/{id}/evidence/{file}", get(evidence_file))
+        .route("/api/zones/scout", get(scout_overview))
         .route("/api/epoch/{id}/shift", post(shift_inside))
         .route("/api/epoch/{id}/confirm", post(confirm))
         .route("/api/epoch/{id}/zones_checked", post(zones_checked))
@@ -353,6 +356,45 @@ fn result(v: Value) -> ApiResult {
 
 /// The cached picture of a day. Only files under the cache folder are ever read.
 /// `?big=1` makes the full-size picture from the clip (cached); if that fails, the small one.
+/// The maps of the scouted clips and the rule, so the page can recount the share of alarms while a zone is dragged.
+async fn alarm_of(State(app): State<Shared>, Path(id): Path<i64>) -> ApiResult {
+    let cfg = app.cfg.read().unwrap().clone();
+    let v = with_db(&app, move |conn| {
+        let mut v = alarm::payload(conn, id);
+        v["evidence"] = zonescout::load_epoch(conn, id).ok().and_then(|e| zonescout::evidence_info(conn, &e)).unwrap_or(Value::Null);
+        v["pictures"] = json!(zonescout::evidence_files(&cfg, id).is_some());
+        Ok(v)
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+/// One of the four pictures of the zone scouting evidence (a fixed list of names: nothing else is served).
+async fn evidence_file(State(app): State<Shared>, Path((id, file)): Path<(i64, String)>) -> Response {
+    if !zonescout::IMAGES.contains(&file.as_str()) {
+        return (StatusCode::NOT_FOUND, "no such picture").into_response();
+    }
+    let path = zonescout::dir_of(&app.cfg.read().unwrap(), id).join(&file);
+    let mime = if file.ends_with(".png") { "image/png" } else { "image/jpeg" };
+    match tokio::task::spawn_blocking(move || std::fs::read(path)).await {
+        Ok(Ok(bytes)) => ([(header::CONTENT_TYPE, HeaderValue::from_static(mime)), (header::CACHE_CONTROL, HeaderValue::from_static("no-cache"))], bytes).into_response(),
+        _ => (StatusCode::NOT_FOUND, "no picture").into_response(),
+    }
+}
+
+/// The card "Разведка зон" of the stages screen: per epoch what is scouted and what the alarms say.
+async fn scout_overview(State(app): State<Shared>) -> ApiResult {
+    let cfg = app.cfg.read().unwrap().clone();
+    let v = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let conn = db::open(std::path::Path::new(&cfg.storage.db)).map_err(|e| e.to_string())?;
+        zonescout::overview(&conn, &cfg)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(bad)?;
+    Ok(Json(v))
+}
+
 async fn frame(State(app): State<Shared>, Path((cam, day)): Path<(i64, i64)>, Query(q): Query<HashMap<String, String>>) -> Response {
     let cfg = app.cfg.read().unwrap().clone();
     let mut path = epochs::frame_path(&cfg, cam, day);

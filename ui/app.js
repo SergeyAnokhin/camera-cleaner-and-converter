@@ -206,7 +206,7 @@ async function poll() {
     if (route.page === "stages") {
       if (JOB.running) renderStagesLive();
       if (EJOB.running) renderStagesEpochs();
-      if (SJOB.running) { renderStagesM2(false); renderStagesAi(false); }
+      if (SJOB.running) { renderStagesScout(false); renderStagesM2(false); renderStagesAi(false); }
     }
     if (route.page === "quarantine" && AJOB.running) await pQuarantine();
     await m6Tick(route);
@@ -422,6 +422,7 @@ async function showDay(day) {
 const STAGE_LIST = [
   ["index", "📂", "Индекс", "Список всех клипов на шаре и время каждого. Только чтение.", "≈ 10 мин на весь архив", "M0", true],
   ["epochs", "📍", "Эпохи", "Где и как стояла камера в каждый период: авто-кандидаты границ по кадру в день, вы подтверждаете и называете.", "≈ 1 ч на весь архив", "M1", true],
+  ["zonescout", "🔭", "Разведка зон", "До 18 дневных клипов эпохи вместо одного кадра: постоянный шум (листва, блики, табличка со временем) и места, где ходят люди и звери. На выходе четыре картинки для рисования зон и доля срабатываний (светофор). Только чтение шары.", "≈ 20–30 с на эпоху", "C", true],
   ["profile", "🧩", "Профиль эпохи", "Шумовая маска (листва, блики), яркость день/ночь, типичная длительность клипа. Только эпохи с ролью.", "минуты на эпоху", "M2", true],
   ["motion", "🏃", "Движение", "По каждому клипу: доля изменений вне шумовой маски, пятно движения, вспышки ИК, карта движения. Сначала плотные часы.", "≈ 1–2 с на клип", "M2", true],
   ["detect", "🎯", "Люди и звери (YOLO)", "YOLOv8s на 3–5 самых подвижных кадрах клипов с движением вне маски; объект считается, если его рамка движется и лежит в правдоподобной зоне. Результат — в «Находках», для курятника и пустой детской — в политике блоков.", "≈ 2–4 с на клип", "M3", true],
@@ -452,14 +453,17 @@ async function pStages() {
     <div class="card" id="idxbox"></div>
     <h3>▶️ Запуск этапа «Эпохи»</h3>
     <div class="card" id="epbox"></div>
+    <h3>▶️ Разведка зон: улики для рисования зон и доля срабатываний</h3>
+    <div class="card" id="zsbox">Загрузка…</div>
     <div data-readiness></div>
     <h3>▶️ Анализ эпох с ролью: профиль → движение → люди и звери → блоки</h3>
     <div class="card" id="m2box">Загрузка…</div>
-    <h3>▶️ Этап 6: 🤖 ИИ для спорного (Ollama → облако по бюджету)</h3>
+    <h3>▶️ Этап 7: 🤖 ИИ для спорного (Ollama → облако по бюджету)</h3>
     <div data-aistatus></div>
     <div class="card" id="aibox">Загрузка…</div>`;
   renderStagesLive(true);
   renderStagesEpochs(true);
+  renderStagesScout(true);
   renderStagesM2(true);
   renderStagesAi(true);
 }
@@ -780,6 +784,7 @@ function epochCard(e, cam) {
       ${e.inherited && e.zones.length ? '<span class="badge warn" title="Зоны скопированы из предыдущей части эпохи: откройте эпоху, посмотрите на её кадры, сдвиньте точки и нажмите «Зоны подходят»">🟡 зоны унаследованы</span>' : ""}
       ${e.role === "nursery" || e.no_cloud ? '<span class="badge warn" title="Кадры этой эпохи не уходят в облачный ИИ">🔒 без облака</span>' : ""}
       ${e.zones.length ? `<span class="badge" title="Нарисованные зоны">🗺️ зон: ${e.zones.length}</span>` : ""}
+      ${alChip(e.alarm)}
       ${e.draft ? `<span class="badge warn" title="ИИ предложил название, роль и зоны; ничего не применено, пока вы не откроете эпоху, не примете и не сохраните">🤖 не проверено</span>` : ""}</div>
     <div class="enums">
       <span>📅 ${fday(e.start)} – ${fday(e.end)}</span>
@@ -804,6 +809,7 @@ async function pEpoch(arg) {
   const d = await api("/api/epoch/" + idStr);
   ROLES = d.roles;
   const e = d.epoch, cam = d.camera;
+  delete AL.cache[e.id];
   EP = { id: e.id, camId: cam.id, cam: cam.name, zones: JSON.parse(JSON.stringify(e.zones)), draft: [], proposal: null, mode: "poly", kind: "plausible", frameDay: d.frames.length ? d.frames[Math.floor(d.frames.length / 2)].day : null, dirty: false, e, d };
   const b = e.boundary;
   if (e.draft) EP.proposal = { draft: true, provider: e.draft.source, model: "", ms: 0, cost_eur: 0, role: e.draft.role || null, name: e.draft.name, note: e.draft.note, zones: e.draft.zones, walk_cells: 0, noise_cells: 0, cells: 0 };
@@ -840,6 +846,7 @@ async function pEpoch(arg) {
       </div>
     </div>
     <h3>🗺️ Зоны на кадре</h3>
+    <div class="card al-box" id="zalarm"></div>
     <div class="zones-wrap">
       <div>
         <div class="toolbar ztools">
@@ -939,6 +946,7 @@ function zoneRedraw() {
   const poly = (pts, color, dashed) => `<polygon points="${pts.map((p) => `${p[0] * 1000},${p[1] * 1000}`).join(" ")}" fill="${color}" fill-opacity="${dashed ? 0.12 : 0.28}" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke" ${dashed ? 'stroke-dasharray="6 4"' : ""}/>`;
   const prop = EP.proposal ? EP.proposal.zones.map((z) => poly(z.points, ZONE_KIND[z.kind][0], true)).join("") : "";
   zaiBox();
+  alPaint($("#zalarm"), EP.id, EP.zones, EP.e.zones);
   svg.innerHTML = EP.zones.map((z) => poly(z.points, ZONE_KIND[z.kind][0], false)).join("") + prop + (EP.draft.length ? (EP.mode === "rect" ? poly(EP.draft, ZONE_KIND[EP.kind][0], true) : `<polyline points="${EP.draft.map((p) => `${p[0] * 1000},${p[1] * 1000}`).join(" ")}" fill="none" stroke="${ZONE_KIND[EP.kind][0]}" stroke-width="2" vector-effect="non-scaling-stroke" stroke-dasharray="6 4"/>`) : "");
   $("#zdots").innerHTML = EP.mode === "poly" ? EP.draft.map((p, i) => `<i class="dot ${i === 0 ? "first" : ""}" style="left:${p[0] * 100}%;top:${p[1] * 100}%;background:${ZONE_KIND[EP.kind][0]}"></i>`).join("")
     : EP.mode === "edit" ? EP.zones.map((z) => z.points.map((p) => `<i class="dot" style="left:${p[0] * 100}%;top:${p[1] * 100}%;background:${ZONE_KIND[z.kind][0]}"></i>`).join("")).join("") : "";
@@ -1008,6 +1016,8 @@ async function saveEpoch(confirmToo) {
     EP.draftApplied = false;
     if (confirmToo) await api(`/api/epoch/${EP.id}/confirm`, {});
     EP.dirty = false;
+    e.zones = JSON.parse(JSON.stringify(EP.zones)); // the "before" of the alarm share is what is stored now
+    zoneRedraw();
     res.textContent = "✅ сохранено, профиль записан в profiles/";
     if (confirmToo) await render();
     gdRefresh();

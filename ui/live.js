@@ -11,7 +11,7 @@ const LV_KIND = { profile: "🎚️ ПРОФИЛЬ ЭПОХИ", motion: "🏃 Д
 // motion is hot magenta on purpose: orange is the colour of the «only noise» zones
 const LV_COLOR = { quiet: "#5dcaa5", motion: "#ff3d9a", person: "#f0997b", animal: "#e8c13a", bird: "#a8b4c0", unsure: "#c58bf0", error: "#ee7373", info: "#7fb2ff" };
 const LV_NAME = { person: "человек", cat: "кошка", dog: "собака", bird: "птица" };
-const PLAN_RU = { profile: "🎚️ Профиль эпох", motion: "🏃 Движение", detect: "🎯 Люди и звери", chain: "🔗 Всё по порядку" };
+const PLAN_RU = { profile: "🎚️ Профиль эпох", motion: "🏃 Движение", detect: "🎯 Люди и звери", chain: "🔗 Всё по порядку", zonescout: "🔭 Разведка зон" };
 let LV = null;
 
 const lvMode = () => localStorage.getItem(LV_MODE_KEY) || "on";

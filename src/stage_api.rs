@@ -3,7 +3,7 @@
 
 use crate::web::{bad, internal, with_db, ApiErr, ApiResult, Shared};
 use crate::resume::{self, RunSpec};
-use crate::{analysis, blocks, db, detect, epochs, findings, quarantine};
+use crate::{analysis, blocks, db, detect, epochs, findings, quarantine, zonescout};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -24,6 +24,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/stage/motion/start", post(motion_start))
         .route("/api/stage/detect/start", post(detect_start))
         .route("/api/stage/chain/start", post(chain_start))
+        .route("/api/stage/zonescout/start", post(zonescout_start))
         .route("/api/stage/pause", post(stage_pause))
         .route("/api/stage/restart", post(stage_restart))
         .route("/api/stage/live", get(stage_live))
@@ -163,6 +164,7 @@ async fn start_spec(app: &Shared, mut spec: RunSpec) -> Result<(), ApiErr> {
             "motion" => analysis::start_motion(job2, cfg, p2, ids, analysis::MotionOpts { scope: analysis::Scope::parse(&s2.scope), limit: s2.limit, only_stale: false, since: None, keep_done: s2.keep_done }),
             "detect" => detect::start_detect(job2, cfg, p2, ids, detect::DetOpts { limit: s2.limit, samples: s2.samples, only_stale: false, since: None }),
             "chain" => analysis::start_chain(job2, cfg, p2, ids, analysis::ChainOpts { scope: analysis::Scope::parse(&s2.scope), limit: s2.limit, samples: s2.samples, plan: s2.plan_secs.clone(), keep_done: s2.keep_done }),
+            "zonescout" => zonescout::start_scout(job2, cfg, p2, ids),
             other => Err(format!("Неизвестный этап «{other}»")),
         }
     })
@@ -192,6 +194,12 @@ async fn motion_start(State(app): State<Shared>, body: Option<Json<Value>>) -> A
 
 async fn detect_start(State(app): State<Shared>, body: Option<Json<Value>>) -> ApiResult {
     start_spec(&app, spec_from("detect", &body)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// "Разведка зон": the epochs in the body (`epochs`), or every epoch without zones.
+async fn zonescout_start(State(app): State<Shared>, body: Option<Json<Value>>) -> ApiResult {
+    start_spec(&app, spec_from("zonescout", &body)).await?;
     Ok(Json(json!({ "ok": true })))
 }
 

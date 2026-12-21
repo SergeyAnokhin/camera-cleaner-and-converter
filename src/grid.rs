@@ -26,7 +26,7 @@ fn hide_window(cmd: &mut Command) {
 fn hide_window(_cmd: &mut Command) {}
 
 /// Runs ffmpeg with optional stdin, collects stdout; time limit and cancel.
-fn run(ffmpeg: &str, args: &[String], input: Option<Vec<u8>>, limit: Duration, cancel: &dyn Fn() -> bool) -> Result<(Vec<u8>, bool, String), AnErr> {
+pub(crate) fn run(ffmpeg: &str, args: &[String], input: Option<Vec<u8>>, limit: Duration, cancel: &dyn Fn() -> bool) -> Result<(Vec<u8>, bool, String), AnErr> {
     let mut cmd = Command::new(ffmpeg);
     cmd.args(args).stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     hide_window(&mut cmd);
@@ -127,6 +127,20 @@ pub fn encode_jpeg(ffmpeg: &str, rgb: &[u8], w: usize, h: usize) -> Result<Vec<u
     match run(ffmpeg, &args, Some(rgb.to_vec()), Duration::from_secs(30), &|| false) {
         Ok((b, true, _)) if b.len() > 100 => Ok(b),
         Ok((_, _, tail)) => Err(format!("JPEG не получился: {tail}")),
+        Err(AnErr::Failed(m)) => Err(m),
+        Err(AnErr::Cancelled) => Err("остановлено".into()),
+    }
+}
+
+/// RGB `w`x`h` -> PNG.
+pub fn encode_png(ffmpeg: &str, rgb: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
+    let args: Vec<String> = ["-nostdin", "-nostats", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{w}x{h}"), "-i", "pipe:0", "-frames:v", "1", "-c:v", "png", "-f", "image2pipe", "pipe:1"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    match run(ffmpeg, &args, Some(rgb.to_vec()), Duration::from_secs(30), &|| false) {
+        Ok((b, true, _)) if b.len() > 50 => Ok(b),
+        Ok((_, _, tail)) => Err(format!("PNG не получился: {tail}")),
         Err(AnErr::Failed(m)) => Err(m),
         Err(AnErr::Cancelled) => Err("остановлено".into()),
     }

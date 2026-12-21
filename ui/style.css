@@ -583,3 +583,17 @@ body.ze-open { overflow: hidden; }
 .ze-opts button { text-align: left; }
 .ze-opts small { margin: -2px 0 8px 2px; line-height: 1.35; }
 .ze-note { margin: 6px 0 0; font-size: .88rem; }
+
+/* share of alarms (ui/alarm.js) */
+.al-box { margin: 10px 0; }
+.al-line { margin: 6px 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.al-bar { position: relative; height: 10px; border-radius: 5px; background: var(--panel2); margin: 6px 0; overflow: hidden; }
+.al-bar i { display: block; height: 100%; background: var(--ok); }
+.al-bar i.yellow { background: var(--warn); }
+.al-bar i.red, .al-bar i.bad { background: var(--bad); }
+.al-bar b { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--text); opacity: .45; }
+.al-note.warn { color: var(--warn); }
+.al-note.bad { color: var(--bad); }
+.al-pics { margin-top: 8px; }
+.al-pics button.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.badge.al-after { margin-left: 4px; }

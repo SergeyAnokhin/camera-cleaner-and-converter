@@ -21,9 +21,10 @@ pub fn routes() -> Router<Shared> {
         .route("/api/exchange/{id}/import", post(import))
 }
 
-async fn candidates(State(app): State<Shared>) -> ApiResult {
+async fn candidates(State(app): State<Shared>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> ApiResult {
     let cfg = app.cfg.read().unwrap().clone();
-    let v = crate::web::with_db(&app, move |conn| exchange::candidates(conn, &cfg)).await?;
+    let all = q.get("all").is_some_and(|v| v == "1");
+    let v = crate::web::with_db(&app, move |conn| exchange::candidates_all(conn, &cfg, all)).await?;
     Ok(Json(json!({ "epochs": v })))
 }
 
@@ -85,6 +86,9 @@ async fn detail(State(app): State<Shared>, Path(id): Path<String>) -> ApiResult 
         if v["kind"] == "boundaries" {
             let conn = db::open(std::path::Path::new(&cfg.storage.db)).map_err(|e| e.to_string())?;
             boundaries::enrich(&conn, &cfg, &id, &mut v)?;
+        } else if v["kind"] == "epochs" {
+            let conn = db::open(std::path::Path::new(&cfg.storage.db)).map_err(|e| e.to_string())?;
+            exchange::enrich_alarm(&conn, &mut v);
         }
         Ok(v)
     })

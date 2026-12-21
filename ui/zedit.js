@@ -277,11 +277,13 @@ function zeRight() {
   const ch = zeChanged();
   box.innerHTML = `<b>Зоны эпохи</b>
     <p class="muted">${ZE_KIND.plausible[2]} — где ходят люди и звери, ${ZE_KIND.noise[2]} — где только шум. Движение в оранжевых зонах не считается. ${ZE_KIND.clear[2]} — «здесь не шум»: снимает штриховку авто-маски там, где она закрыла нужное место. Зоны общие для всей эпохи.</p>
+    <div class="al-box" id="ze-alarm"></div>
     <div id="ze-list">${list}</div>
     <div class="toolbar"><button data-ze="undo" ${ZE.history.length || ZE.draft.length ? "" : "disabled"}>↩️ Отменить шаг</button><button data-ze="reset" ${ch ? "" : "disabled"} title="Вернуть зоны, как они были при открытии">↺ Как было</button></div>
     <div class="ze-apply"><button class="primary" data-ze="apply" ${ch ? "" : "disabled"}>✅ Применить изменения…</button>
       <small class="muted">${ch ? "Дальше вы выберете: продолжить с новыми зонами или пересчитать эпоху. Пока не выберете, ничего не записывается." : "Пока ничего не изменено."}</small></div>
     <p class="muted ze-note">🔎 В этой эпохе уже посчитано клипов: <b>${int(ZE.current)}</b>${ZE.stale ? `, ещё ${int(ZE.stale)} устарело (посчитаны с другими зонами)` : ""}.</p>`;
+  alPaint($("#ze-alarm"), ZE.id, ZE.zones, JSON.parse(ZE.orig));
 }
 
 // What happens after "apply": the run reads zones once at its start, so it is restarted either way.

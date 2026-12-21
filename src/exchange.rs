@@ -9,10 +9,12 @@
 //! * Claude is a cloud model, so the cloud rules apply to what goes into a package: never the nursery, never what
 //!   the epoch or the settings forbid; an epoch without a role goes only when the user says so explicitly. The check
 //!   for frames of a boundary package is `frame_allowed` (one hook: the "no people in the frame" rule replaces it later);
-//! * no camera names or paths of the archive are written into a package.
+//! * no camera names or paths of the archive are written into a package;
+//! * a package of epochs for zones also carries the zone scouting evidence (`zonescout`): background, heat of noise,
+//!   heat of walking, overlay, the numbers, and the share of alarms before (`alarm`).
 
 use crate::config::Config;
-use crate::{ai, db, epochs, profiles, zones_api};
+use crate::{ai, alarm, db, epochs, profiles, zones_api, zonescout};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -20,7 +22,6 @@ use std::path::{Path, PathBuf};
 
 pub const VERSION: u32 = 1;
 const ZONE_ROLES: &[&str] = &["garden", "coop", "trap", "street"];
-const ZONE_MIN_BYTES: i64 = 1 << 30;
 const FRAMES_PER_EPOCH: usize = 3;
 
 pub fn root(cfg: &Config) -> PathBuf {
@@ -63,10 +64,11 @@ pub fn day_iso(day: i64) -> String {
 /// (`ai::cloud_refusal`: the epoch's ban, the settings, rooms and the street only with consent).
 pub fn frame_allowed(conn: &Connection, cfg: &Config, epoch_id: i64) -> Result<(), String> {
     let (role, ..) = ai::epoch_cloud_row(conn, epoch_id).map_err(|e| e.to_string())?.ok_or("эпоха не найдена")?;
-    match role.as_str() {
-        "" => return Err("у эпохи нет роли: её кадры не отправляются".into()),
-        "nursery" | "room" => return Err("детская и комнаты: кадры уйдут только после проверки «людей нет»".into()),
-        _ => {}
+    if role.is_empty() {
+        return Err("у эпохи нет роли: её кадры не отправляются".into());
+    }
+    if let Some(why) = role_refusal(&role) {
+        return Err(why.into());
     }
     match ai::epoch_refusal(conn, cfg, epoch_id) {
         Some(why) => Err(why),
@@ -74,8 +76,14 @@ pub fn frame_allowed(conn: &Connection, cfg: &Config, epoch_id: i64) -> Result<(
     }
 }
 
-/// Epochs that still need a role or zones, and whether they may go into a package.
-pub fn candidates(conn: &Connection, cfg: &Config) -> rusqlite::Result<Vec<Value>> {
+/// The roles whose frames never go into a package until the "no people in the frame" check exists.
+fn role_refusal(role: &str) -> Option<&'static str> {
+    matches!(role, "nursery" | "room").then_some("детская и комнаты: кадры уйдут только после проверки «людей нет»")
+}
+
+/// Epochs that still need a role or zones, and whether they may go into a package; with `all` the epochs that already have zones are listed too (`needs: "recheck"`).
+/// An epoch is shown whatever its role and size are: what may be sent is told by `excluded`, not by the list.
+pub fn candidates_all(conn: &Connection, cfg: &Config, all: bool) -> rusqlite::Result<Vec<Value>> {
     let mut st = conn.prepare(
         "SELECT e.id, e.start_day, e.role, e.name, e.zones, e.no_cloud, e.cloud_ok,
                 (SELECT count(*) FROM epoch_days d WHERE d.camera_id=e.camera_id AND d.state=1) AS frames
@@ -90,14 +98,25 @@ pub fn candidates(conn: &Connection, cfg: &Config) -> rusqlite::Result<Vec<Value
         let bytes = epoch_bytes(conn, id).unwrap_or(0);
         let needs = if role.is_empty() {
             "role"
-        } else if ZONE_ROLES.contains(&role.as_str()) && bytes >= ZONE_MIN_BYTES && zones_n == 0 {
+        } else if matches!(role.as_str(), "blocked" | "test") {
+            continue; // a shelf or a test camera has nothing to draw zones on
+        } else if zones_n == 0 {
             "zones"
+        } else if all {
+            "recheck"
         } else {
             continue;
         };
-        let refusal = if role.is_empty() { None } else { ai::cloud_refusal(&role, no_cloud, cloud_ok, &cfg.ai.never_cloud_roles) };
+        let refusal = if role.is_empty() { None } else { role_refusal(&role).or_else(|| ai::cloud_refusal(&role, no_cloud, cloud_ok, &cfg.ai.never_cloud_roles)) };
         let excluded = refusal.map(str::to_string).or(if frames == 0 { Some("нет кадров: запустите этап «Эпохи»".to_string()) } else { None });
-        out.push(json!({ "id": id, "start": start, "from": day_iso(start), "name": name, "role": role, "needs": needs, "bytes": bytes, "no_role": role.is_empty(), "excluded": excluded }));
+        let (evidence, alarm_now) = match zonescout::load_epoch(conn, id) {
+            Ok(e) => (zonescout::evidence_info(conn, &e), alarm::summary(conn, id, None)),
+            Err(_) => (None, Value::Null),
+        };
+        out.push(json!({
+            "id": id, "start": start, "from": day_iso(start), "name": name, "role": role, "needs": needs, "bytes": bytes, "no_role": role.is_empty(), "excluded": excluded,
+            "zones": zones_n, "evidence": evidence, "alarm": alarm_now,
+        }));
     }
     Ok(out)
 }
@@ -126,7 +145,7 @@ fn task_epochs(prompt_dir: &str) -> String {
     format!(
         r#"# Задание: роль и зоны для эпох камер видеонаблюдения
 
-Папка пакета: `{prompt_dir}`. Здесь `input.json` (список эпох) и `frames/` (по {FRAMES_PER_EPOCH} кадра на эпоху: начало, середина, конец).
+Папка пакета: `{prompt_dir}`. Здесь `input.json` (список эпох) и `frames/` (по {FRAMES_PER_EPOCH} кадра на эпоху: начало, середина, конец; и, если была «разведка зон», четыре картинки улик).
 Эпоха — период, когда камера стояла в одном месте с одним ракурсом.
 
 ## Что сделать
@@ -134,7 +153,8 @@ fn task_epochs(prompt_dir: &str) -> String {
 1. `role` — одна из ролей (id из списка ниже);
 2. `name` — короткое название места по-русски, до 60 символов («двор у ворот», «курятник, вид сверху»); без имён людей;
 3. `zones` — только если роль `garden`, `coop`, `trap` или `street`: многоугольники на кадре середины эпохи;
-4. `note` — одна строка: как уверен и почему (до 200 символов).
+4. `note` — одна строка: как уверен и почему (до 200 символов);
+5. `expected_alarm_share` — только если у эпохи есть `alarm` в `input.json`: твоя оценка доли клипов с тревогой после твоих зон, число от 0 до 1.
 
 ## Роли
 {roles}
@@ -144,12 +164,24 @@ fn task_epochs(prompt_dir: &str) -> String {
 - `kind: "noise"` — где бывает только шум (кроны деревьев, небо, окна, стены, блики);
 - каждая зона — от 3 до 20 точек; всего не больше 12 зон на эпоху; прямоугольники подходят.
 
+## Улики для зон (если у эпохи есть поле `evidence` и картинки `e<id>_bg.jpg`, `_noise.png`, `_walk.png`, `_overlay.jpg`)
+Это не догадка, а измерение по многим клипам эпохи (до 18 дневных клипов, по 20 с, без вспышек и ИК).
+- `_bg.jpg` — фон: медиана дневных кадров, люди из неё исчезли. Рисуй зоны по нему.
+- `_noise.png` — тепловая карта **постоянного шума**: пиксель двигался сильно в большой доле клипов (листва, блики, табличка со временем). Яркое = шум.
+- `_walk.png` — тепловая карта **ходьбы**: где в клипах двигались предметы размером с человека или зверя, плюс следы ног от детектора (`yolo_points`). Яркое = ходят.
+- `_overlay.jpg` — готовое предположение программы: **красное** — шум, **зелёное** — ходьба. Это подсказка, а не ответ: поправь, если она явно ошибается (например, зелёное на стене).
+- В `input.json` у эпохи: `clips_used` (сколько клипов в основе), `yolo_points`, `noise_share` и `walk_share` (доли кадра), `alarm`: доля сработавших клипов **сейчас** (`now`), без зон (`without_zones`), если взять зелёное и красное как зоны (`with_scout_walk`), и цель `target` = 0.15.
+- Рисуй `plausible` по зелёному (дорожка, порог, земля), `noise` по красному и по краям, где ходьбы нет.
+- **Чего не делать:** не рисуй «ходьбу» на стенах, небе, крышах и кронах; не закрывай зоной почти весь кадр; не рисуй `noise` там, где ходят люди (по яркой дорожке на `_walk.png`); не повторяй зону, которая явно шире дорожки.
+- Если доля срабатываний больше 33 %, сузь зону ходьбы до тропинки или порога; если и так не получается, честно напиши в `note`, что шум не отфильтровать, и почему (дорога, улица, колеблющаяся листва над землёй).
+- Цель: не больше 15 % клипов с «тревогой». Напиши в ответе `expected_alarm_share` (число 0..1) — твою оценку доли после твоих зон; приложение само пересчитает её по картам и покажет рядом.
+
 ## Куда писать ответ
 Файл `result.json` **в этой же папке** (строго JSON, без комментариев):
 ```json
 {{ "version": {VERSION},
   "epochs": [
-    {{ "id": 123, "role": "garden", "name": "двор у ворот", "note": "уверен: виден забор и грядки",
+    {{ "id": 123, "role": "garden", "name": "двор у ворот", "note": "уверен: виден забор и грядки", "expected_alarm_share": 0.12,
       "zones": [ {{ "kind": "plausible", "points": [[0.1,0.6],[0.9,0.6],[0.9,0.95],[0.1,0.95]] }},
                  {{ "kind": "noise", "points": [[0,0],[1,0],[1,0.3],[0,0.3]] }} ] }}
   ] }}
@@ -183,6 +215,31 @@ fn task_report(prompt_dir: &str) -> String {
     )
 }
 
+/// The `input.json` row of one epoch: the frames, and the zone scouting evidence when it is there and still about this
+/// epoch (its four pictures are copied into `frames/`). No camera name and no path of the archive goes into it.
+pub(crate) fn epoch_item(conn: &Connection, cfg: &Config, dir: &Path, eid: i64, cand: &Value, frames: Vec<Value>) -> Result<Value, String> {
+    let info = zonescout::load_epoch(conn, eid).ok().and_then(|e| zonescout::evidence_info(conn, &e)).filter(|i| i["stale"] != true);
+    let pics = info.as_ref().and_then(|_| zonescout::evidence_files(cfg, eid));
+    let evidence = match (info, pics) {
+        (Some(info), Some(pics)) => {
+            let mut put = serde_json::Map::new();
+            for (src, n) in pics.iter().zip(zonescout::IMAGES) {
+                let name = format!("frames/e{eid}_{n}");
+                std::fs::copy(src, dir.join(&name)).map_err(|e| format!("не скопировать картинку улик: {e}"))?;
+                put.insert(n.split('.').next().unwrap_or(n).to_string(), json!(name));
+            }
+            json!({ "clips_used": info["clips_used"], "yolo_points": info["yolo_points"], "noise_share": info["noise_share"], "walk_share": info["walk_share"], "pictures": put })
+        }
+        _ => Value::Null,
+    };
+    let mut item = json!({ "id": eid, "from": cand["from"], "current_role": cand["role"], "needs": cand["needs"], "frames": frames, "evidence": evidence });
+    if !item["evidence"].is_null() {
+        let a = alarm::full(conn, eid);
+        item["alarm"] = json!({ "now": a["now"], "without_zones": a["without_zones"], "with_scout_walk": a["with_scout_walk"], "target": a["target"] });
+    }
+    Ok(item)
+}
+
 /// A package with the frames of the chosen epochs. Returns what the screen shows.
 pub fn create_epochs(conn: &Connection, cfg: &Config, ids: &[i64], include_roleless: bool) -> Result<Value, String> {
     if ids.is_empty() {
@@ -191,7 +248,7 @@ pub fn create_epochs(conn: &Connection, cfg: &Config, ids: &[i64], include_rolel
     if ids.len() > 40 {
         return Err("слишком много эпох за раз (не больше 40)".into());
     }
-    let cands = candidates(conn, cfg).map_err(|e| e.to_string())?;
+    let cands = candidates_all(conn, cfg, true).map_err(|e| e.to_string())?;
     let db_path = PathBuf::from(&cfg.storage.db);
     let id = new_id("epochs");
     let dir = dir_of(cfg, &id)?;
@@ -222,13 +279,16 @@ pub fn create_epochs(conn: &Connection, cfg: &Config, ids: &[i64], include_rolel
             std::fs::copy(&src, dir.join(&name)).map_err(|e| format!("не скопировать кадр: {e}"))?;
             files.push(json!({ "file": name, "date": day_iso(*day) }));
         }
-        items.push(json!({ "id": eid, "from": c["from"], "current_role": c["role"], "needs": c["needs"], "frames": files }));
+        let item = epoch_item(conn, cfg, &dir, *eid, c, files)?;
+        items.push(item);
     }
     let input = json!({ "version": VERSION, "kind": "epochs", "roles": roles_json(), "epochs": items });
     write(&dir, "input.json", &serde_json::to_string_pretty(&input).map_err(|e| e.to_string())?)?;
     write(&dir, "task.md", &task_epochs(&dir.display().to_string()))?;
     write(&dir, "meta.json", &json!({ "id": id, "kind": "epochs", "created": db::now(), "epochs": items.len() }).to_string())?;
-    Ok(package_info(cfg, &id))
+    let mut info = package_info(cfg, &id);
+    info["without_evidence"] = json!(items.iter().filter(|i| i["evidence"].is_null()).count());
+    Ok(info)
 }
 
 /// A package with an anonymous summary of the archive and the task "write report.md".
@@ -302,6 +362,8 @@ pub struct Answer {
     pub name: String,
     pub note: String,
     pub zones: Value,
+    /// Claude's own estimate of the alarm share after its zones (0..1); the app recounts it itself.
+    pub expected_alarm: Option<f64>,
 }
 
 pub(crate) fn clean(s: &str, max: usize) -> String {
@@ -344,7 +406,13 @@ pub fn parse_result(v: &Value, allowed: &HashSet<i64>) -> (Vec<Answer>, Vec<Stri
                 }
             },
         };
-        ok.push(Answer { id, role, name: clean(r.get("name").and_then(Value::as_str).unwrap_or(""), 60), note: clean(r.get("note").and_then(Value::as_str).unwrap_or(""), 200), zones });
+        // 0..1; a number above 1 up to 100 is read as percent, anything else is dropped
+        let expected_alarm = r.get("expected_alarm_share").and_then(Value::as_f64).and_then(|v| match v {
+            v if (0.0..=1.0).contains(&v) => Some(v),
+            v if v > 1.0 && v <= 100.0 => Some(v / 100.0),
+            _ => None,
+        });
+        ok.push(Answer { id, role, name: clean(r.get("name").and_then(Value::as_str).unwrap_or(""), 60), note: clean(r.get("note").and_then(Value::as_str).unwrap_or(""), 200), zones, expected_alarm });
     }
     (ok, errs)
 }
@@ -378,13 +446,24 @@ pub fn detail(cfg: &Config, id: &str) -> Result<Value, String> {
         None if dir.join("result.json").exists() => (vec![], vec!["result.json не читается как JSON".into()]),
         None => (vec![], vec![]),
     };
-    v["answers"] = Value::Array(rows.iter().map(|a| json!({ "id": a.id, "role": a.role, "name": a.name, "note": a.note, "zones": a.zones })).collect());
+    v["answers"] = Value::Array(rows.iter().map(|a| json!({ "id": a.id, "role": a.role, "name": a.name, "note": a.note, "zones": a.zones, "expected_alarm": a.expected_alarm })).collect());
     v["errors"] = json!(errs);
     v["from_input"] = Value::Array(
         read_json(&dir.join("input.json")).and_then(|i| i["epochs"].as_array().cloned()).unwrap_or_default().into_iter().map(|e| json!({ "id": e["id"], "from": e["from"], "needs": e["needs"] })).collect(),
     );
     v["report"] = std::fs::read_to_string(dir.join("report.md")).ok().map(|t| Value::String(t.chars().take(60_000).collect())).unwrap_or(Value::Null);
     Ok(v)
+}
+
+/// Next to every answer row: the share of alarms the epoch gives now (`alarm_before`) and the one Claude's zones would
+/// give (`alarm_after`, counted by the app from the same maps, not taken from the answer).
+pub fn enrich_alarm(conn: &Connection, v: &mut Value) {
+    let Some(rows) = v["answers"].as_array_mut() else { return };
+    for r in rows {
+        let Some(id) = r["id"].as_i64() else { continue };
+        r["alarm_before"] = alarm::summary(conn, id, None);
+        r["alarm_after"] = alarm::summary(conn, id, Some(&r["zones"].to_string()));
+    }
 }
 
 /// Accepted rows become drafts; the epochs themselves stay as they are.
@@ -399,8 +478,8 @@ pub fn import(conn: &Connection, cfg: &Config, id: &str, accept: &[i64]) -> Resu
             continue;
         }
         conn.execute(
-            "INSERT OR REPLACE INTO epoch_drafts(epoch_id,role,name,zones,source,note,created) VALUES(?1,?2,?3,?4,'claude',?5,?6)",
-            params![a.id, a.role, a.name, a.zones.to_string(), a.note, db::now()],
+            "INSERT OR REPLACE INTO epoch_drafts(epoch_id,role,name,zones,source,note,created,expected_alarm) VALUES(?1,?2,?3,?4,'claude',?5,?6,?7)",
+            params![a.id, a.role, a.name, a.zones.to_string(), a.note, db::now(), a.expected_alarm],
         )
         .map_err(|e| e.to_string())?;
         n += 1;
@@ -462,7 +541,7 @@ mod tests {
              CREATE TABLE epochs (id INTEGER PRIMARY KEY, camera_id INTEGER, start_day INTEGER, role TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', zones TEXT NOT NULL DEFAULT '[]', no_cloud INTEGER NOT NULL DEFAULT 0, cloud_ok INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE epoch_days (camera_id INTEGER, day INTEGER, state INTEGER, bright REAL, sat REAL);
              CREATE TABLE rollup (camera_id INTEGER, day INTEGER, hour INTEGER, clips INTEGER, bytes INTEGER);
-             CREATE TABLE epoch_drafts (epoch_id INTEGER PRIMARY KEY, role TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', zones TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL);
+             CREATE TABLE epoch_drafts (epoch_id INTEGER PRIMARY KEY, role TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', zones TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, expected_alarm REAL);
              INSERT INTO cameras VALUES(1,'a',10);
              INSERT INTO epochs(id,camera_id,start_day,role) VALUES(1,1,100,''),(2,1,200,'nursery'),(3,1,300,'garden');
              INSERT INTO rollup VALUES(1,350,1,5,3000000000);
@@ -476,7 +555,7 @@ mod tests {
     fn the_nursery_never_goes_and_a_roleless_epoch_is_flagged() {
         let cfg = Config::default();
         let conn = mem();
-        let c = candidates(&conn, &cfg).unwrap();
+        let c = candidates_all(&conn, &cfg, false).unwrap();
         let by = |id: i64| c.iter().find(|x| x["id"] == id).cloned();
         assert!(by(2).is_none() || by(2).unwrap()["excluded"].is_string(), "a nursery epoch is never offered as sendable");
         assert_eq!(by(1).unwrap()["no_role"], true);
@@ -510,5 +589,91 @@ mod tests {
         assert_eq!(package_info(&cfg, id)["state"], "imported");
         assert!(import(&conn, &cfg, "../x", &[1]).is_err());
         let _ = std::fs::remove_dir_all(root(&cfg));
+    }
+
+    #[test]
+    fn any_role_without_zones_is_listed_and_the_sending_rules_stay() {
+        let cfg = Config::default();
+        let conn = mem();
+        conn.execute_batch(
+            "INSERT INTO epochs(id,camera_id,start_day,role,zones) VALUES(4,1,400,'street','[]'),(5,1,500,'blocked','[]'),(6,1,600,'room','[]'),
+               (7,1,700,'garden','[{\"kind\":\"noise\",\"points\":[[0,0],[1,0],[1,1]]}]');",
+        )
+        .unwrap();
+        let c = candidates_all(&conn, &cfg, false).unwrap();
+        let by = |c: &[Value], id: i64| c.iter().find(|x| x["id"] == id).cloned();
+        assert_eq!(by(&c, 4).unwrap()["needs"], "zones", "a street epoch is listed whatever its size (it has no rollup at all)");
+        assert!(by(&c, 5).is_none(), "a shelf or a test camera has nothing to draw zones on");
+        assert!(by(&c, 6).unwrap()["excluded"].as_str().unwrap().contains("людей нет"), "a room is listed but never sent");
+        assert!(by(&c, 7).is_none(), "an epoch with zones is not offered by default");
+        let all = candidates_all(&conn, &cfg, true).unwrap();
+        assert_eq!(by(&all, 7).unwrap()["needs"], "recheck");
+        assert_eq!(by(&all, 7).unwrap()["zones"], 1);
+        assert!(by(&all, 3).unwrap()["alarm"]["share"].is_null(), "no scouting yet: no share, not an error");
+    }
+
+    #[test]
+    fn the_expected_alarm_share_is_a_fraction_or_a_percent_and_nothing_else() {
+        let v = json!({ "epochs": [
+            { "id": 1, "role": "garden", "expected_alarm_share": 0.12 },
+            { "id": 2, "role": "garden", "expected_alarm_share": 12 },
+            { "id": 3, "role": "garden", "expected_alarm_share": 140 },
+            { "id": 4, "role": "garden", "expected_alarm_share": -0.2 },
+            { "id": 5, "role": "garden", "expected_alarm_share": "low" },
+            { "id": 6, "role": "garden" }
+        ] });
+        let (ok, _) = parse_result(&v, &allowed(&[1, 2, 3, 4, 5, 6]));
+        let got: Vec<Option<f64>> = ok.iter().map(|a| a.expected_alarm).collect();
+        assert_eq!(got, vec![Some(0.12), Some(0.12), None, None, None, None]);
+    }
+
+    #[test]
+    fn the_package_row_carries_the_evidence_and_no_camera_name() {
+        let mut cfg = Config::default();
+        cfg.storage.cache = std::env::temp_dir().join(format!("camclean-ex3-{}", std::process::id())).display().to_string();
+        let conn = mem();
+        conn.execute_batch(include_str!("zonescout_test_schema.sql")).unwrap();
+        conn.execute("UPDATE cameras SET name='kamera-xyz'", []).unwrap();
+        // scouted: eight clips (a walker in the middle of the frame in every one) and the masks
+        for i in 0..8i64 {
+            let mut map = vec![0u8; 576];
+            for k in 0..9 {
+                map[(8 + k / 3) * 32 + 10 + k % 3 + i as usize] = 120;
+            }
+            conn.execute("INSERT INTO scout_clips(epoch_id,path,ts,state,pairs,map,at) VALUES (3,?1,?2,1,50,?3,0)", params![format!("c{i}.mp4"), i, map]).unwrap();
+        }
+        let walk = vec![255u8; 160 * 90];
+        conn.execute("INSERT INTO zone_evidence(epoch_id,window,noise,walk,clips_used,yolo_points,at) VALUES (3,'300..0',?1,?2,8,15,0)", params![vec![0u8; 160 * 90], walk]).unwrap();
+        let pics = zonescout::dir_of(&cfg, 3);
+        std::fs::create_dir_all(&pics).unwrap();
+        for n in zonescout::IMAGES {
+            std::fs::write(pics.join(n), b"picture").unwrap();
+        }
+        let dir = root(&cfg).join("p9-epochs");
+        std::fs::create_dir_all(dir.join("frames")).unwrap();
+        let cand = candidates_all(&conn, &cfg, false).unwrap().into_iter().find(|c| c["id"] == 3).unwrap();
+        let item = epoch_item(&conn, &cfg, &dir, 3, &cand, vec![]).unwrap();
+        assert_eq!((item["evidence"]["clips_used"].as_i64(), item["evidence"]["yolo_points"].as_i64()), (Some(8), Some(15)));
+        assert_eq!(item["evidence"]["pictures"]["walk"], "frames/e3_walk.png");
+        for n in ["bg.jpg", "noise.png", "walk.png", "overlay.jpg"] {
+            assert!(dir.join(format!("frames/e3_{n}")).is_file(), "{n} is copied into the package");
+        }
+        assert_eq!(item["alarm"]["target"], 0.15);
+        assert_eq!(item["alarm"]["without_zones"]["clips"], 8);
+        assert_eq!(item["alarm"]["without_zones"]["light"], "bad", "a walker in every clip: everything fires");
+        assert!(!item.to_string().contains("kamera-xyz"), "no camera name in the package: {item}");
+        // a boundary that moved since the scouting makes the evidence stale: it is not sent
+        conn.execute("UPDATE zone_evidence SET window='299..0'", []).unwrap();
+        assert!(epoch_item(&conn, &cfg, &dir, 3, &cand, vec![]).unwrap()["evidence"].is_null());
+        // no evidence: the old package, with no alarm block
+        let none = epoch_item(&conn, &cfg, &dir, 1, &cand, vec![]).unwrap();
+        assert!(none["evidence"].is_null() && none["alarm"].is_null());
+        // the answers are shown next to the shares before and after
+        let mut v = json!({ "answers": [ { "id": 3, "zones": [ { "kind": "plausible", "points": [[0.0,0.9],[1.0,0.9],[1.0,1.0],[0.0,1.0]] } ] } ] });
+        enrich_alarm(&conn, &mut v);
+        assert_eq!(v["answers"][0]["alarm_before"]["light"], "bad");
+        assert_eq!(v["answers"][0]["alarm_after"]["share"], 0.0, "zones away from the walkers: nothing fires");
+        let _ = std::fs::remove_dir_all(root(&cfg));
+        let _ = std::fs::remove_dir_all(&pics);
     }
 }

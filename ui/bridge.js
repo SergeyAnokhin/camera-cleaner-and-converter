@@ -4,7 +4,10 @@
 // the answer and shows it for confirmation. An accepted row only becomes a DRAFT (see confirm.js): nothing is applied by itself.
 // Loaded before app.js; uses api, esc, int, fb, toast, view, $, ROLES, ensureRoles, roleOf, ftime.
 
-const BR = { open: null, timer: 0, cand: null, sel: new Set(), roleless: false, bcand: null, bsel: new Set() };
+const BR = { open: null, timer: 0, cand: null, sel: new Set(), roleless: false, bcand: null, bsel: new Set(), all: false };
+// how many epochs go into one package: up to 30 is normal, up to 40 is still allowed (yellow), above 40 the server refuses
+const BR_BUDGET = { normal: 30, max: 40 };
+const brCandUrl = () => "/api/exchange/candidates" + (BR.all ? "?all=1" : "");
 const BR_STATE = { waiting: ["⏳", "ждёт Claude"], answered: ["📥", "ответ пришёл"], imported: ["✅", "разобран"] };
 const BR_KIND = { epochs: "🗺️ Роли и зоны", report: "📊 Отчёт по архиву", boundaries: "📐 Границы эпох" };
 const BR_ACTION = { keep: ["✅", "оставить границу"], merge: ["🔗", "склеить с предыдущей эпохой"], move: ["↔️", "сдвинуть дату"] };
@@ -57,6 +60,14 @@ function brBoundaryHtml(d) {
     ${d.report ? `<h4>📝 Заметки Claude</h4><pre class="br-rep">${esc(d.report)}</pre>` : ""}`;
 }
 
+// "62 % → 14 %": the share now and the one the zones of the answer would give (counted by the app, not taken on trust)
+function brAlarmCell(a) {
+  const b = a.alarm_before, f = a.alarm_after;
+  if (!a.zones.length || !f || f.share == null) return `<span class="muted">${a.expected_alarm != null ? `по Claude ≈ ${Math.round(a.expected_alarm * 100)} %` : "—"}</span>`;
+  const [ic] = AL_LIGHT[f.light] || AL_LIGHT.none;
+  return `${b && b.share != null ? `${alPct(b.share)} → ` : ""}<b>${ic} ${alPct(f.share)}</b>${a.expected_alarm != null ? `<br><small class="muted">по Claude ≈ ${Math.round(a.expected_alarm * 100)} %</small>` : ""}${f.light === "red" || f.light === "bad" ? `<br><small class="muted">${esc(AL_TEXT[f.light])}</small>` : ""}`;
+}
+
 function brAnswerHtml(d) {
   if (d.kind === "boundaries") return brBoundaryHtml(d);
   if (d.kind === "report") {
@@ -66,12 +77,12 @@ function brAnswerHtml(d) {
   const rows = d.answers.map((a) => {
     const e = label.get(a.id) || {};
     return `<tr><td><input type="checkbox" data-bra="${a.id}" ${a.role ? "checked" : ""}></td>
-      <td>эпоха с ${esc(e.from || "?")}<br><small class="muted">${e.needs === "zones" ? "нужны зоны" : "нужна роль"}</small></td>
+      <td>эпоха с ${esc(e.from || "?")}<br><small class="muted">${BR_NEEDS[e.needs] || "нужна роль"}</small></td>
       <td>${a.role ? roleBadge(a.role) : '<span class="muted">не уверен</span>'}</td><td>${esc(a.name) || "—"}</td>
-      <td>${a.zones.length ? `${a.zones.length} зон` : "—"}</td><td class="muted">${esc(a.note) || ""}</td></tr>`;
+      <td>${a.zones.length ? `${a.zones.length} зон` : "—"}</td><td>${brAlarmCell(a)}</td><td class="muted">${esc(a.note) || ""}</td></tr>`;
   }).join("");
   return `${d.errors.length ? `<div class="hint warn">⚠️ Часть ответа не принята:<ul>${d.errors.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
-    ${d.answers.length ? `<table><tr><th></th><th>Эпоха</th><th>Роль</th><th>Название</th><th>Зоны</th><th>Заметка Claude</th></tr>${rows}</table>
+    ${d.answers.length ? `<table><tr><th></th><th>Эпоха</th><th>Роль</th><th>Название</th><th>Зоны</th><th title="Доля клипов с «тревогой»: сейчас → по зонам Claude. Считает приложение по картам разведки; в скобках — оценка самого Claude">Срабатывания: до → после</th><th>Заметка Claude</th></tr>${rows}</table>
       <p class="muted">Отмеченное станет <b>черновиком</b>: вы увидите его на кадре и подтвердите (или поправите) в очереди «Подтвердить». Сама эпоха не изменится.</p>
       <div class="toolbar"><button class="primary" data-br="import" data-id="${d.id}">✅ Принять отмеченное в черновики</button></div>` : `<p class="muted">В ответе нет ни одной принятой строки.</p>`}
     ${d.report ? `<h4>📝 Заметки Claude</h4><pre class="br-rep">${esc(d.report)}</pre>` : ""}`;
@@ -97,18 +108,30 @@ async function brRefresh() {
   }
 }
 
+const BR_NEEDS = { zones: "🗺️ зоны", role: "🎭 роль", recheck: "🔁 перепроверить зоны" };
+function brEvidence(e) {
+  const v = e.evidence;
+  if (!v) return '<span class="muted" title="Без разведки Claude увидит только три кадра. Запустите «🔭 Разведка зон» на экране «Этапы»">нет улик</span>';
+  return `🔭 клипов ${v.clips_used}${v.stale ? ' <span class="badge warn" title="Границы эпохи менялись после разведки: в пакет улики не пойдут">устарело</span>' : ""}`;
+}
 function brCandHtml(c) {
-  if (!c.epochs.length) return `<p class="muted">✅ Все эпохи уже размечены: ролей и зон не хватает ни у одной.</p>`;
+  const toggle = `<label class="muted"><input type="checkbox" id="br-all" ${BR.all ? "checked" : ""}> показать и эпохи, у которых зоны уже есть (перепроверка)</label>`;
+  if (!c.epochs.length) return `<p class="muted">✅ Все эпохи уже размечены: ролей и зон не хватает ни у одной.</p>${toggle}`;
   const rows = c.epochs.map((e) => {
     const dis = !!e.excluded;
     return `<tr class="${dis ? "muted" : ""}"><td><input type="checkbox" data-brc="${e.id}" ${dis ? "disabled" : BR.sel.has(e.id) ? "checked" : ""}></td>
       <td>эпоха с ${esc(e.from)}</td><td>${e.no_role ? '<span class="badge warn">без роли</span>' : roleBadge(e.role)}</td>
-      <td>${e.needs === "zones" ? "🗺️ зоны" : "🎭 роль"}</td><td class="n">${fb(e.bytes)}</td><td>${dis ? "🚫 " + esc(e.excluded) : ""}</td></tr>`;
+      <td>${BR_NEEDS[e.needs] || e.needs}</td><td class="n">${fb(e.bytes)}</td><td>${brEvidence(e)}</td><td>${alChip(e.alarm) || '<span class="muted">—</span>'}</td><td>${dis ? "🚫 " + esc(e.excluded) : ""}</td></tr>`;
   }).join("");
+  const n = BR.sel.size;
+  const budget = n > BR_BUDGET.max ? `<p class="hint bad">⛔ Отмечено эпох: <b>${n}</b>, в один пакет — не больше ${BR_BUDGET.max}. Уберите лишние: остальные пойдут следующим пакетом.</p>`
+    : n > BR_BUDGET.normal ? `<p class="hint warn">🟡 Отмечено эпох: <b>${n}</b>. Обычно в пакете до ${BR_BUDGET.normal}: больше — Claude читает дольше и чаще ошибается. Лучше разбить на два пакета.</p>` : "";
+  const noEv = c.epochs.filter((e) => !e.excluded && BR.sel.has(e.id) && !e.evidence).length;
   const anyRoleless = c.epochs.some((e) => e.no_role && !e.excluded && BR.sel.has(e.id));
-  return `<table><tr><th></th><th>Эпоха</th><th>Роль</th><th>Что нужно</th><th class="n">Объём</th><th></th></tr>${rows}</table>
+  return `<table><tr><th></th><th>Эпоха</th><th>Роль</th><th>Что нужно</th><th class="n">Объём</th><th title="Измерение по многим клипам: шум и места, где ходят">Улики</th><th title="Доля клипов, в которых зона «сработала»">Срабатывания</th><th></th></tr>${rows}</table>
+    ${budget}${noEv ? `<p class="hint">🔭 У отмеченных эпох без улик (${noEv}) Claude увидит только три кадра. Лучше сначала запустить «Разведку зон» на экране <a href="#/stages">🧭 Этапы</a>.</p>` : ""}${toggle}
     ${anyRoleless ? `<label class="hint warn br-ack"><input type="checkbox" id="br-roleless" ${BR.roleless ? "checked" : ""}> Я подтверждаю: у отмеченных эпох без роли <b>нет детской</b>. Их кадры увидит Claude (облачная модель).</label>` : ""}
-    <div class="toolbar"><button class="primary" data-br="make" ${BR.sel.size ? "" : "disabled"}>📤 Подготовить пакет (${BR.sel.size})</button></div>`;
+    <div class="toolbar"><button class="primary" data-br="make" ${BR.sel.size && BR.sel.size <= BR_BUDGET.max ? "" : "disabled"}>📤 Подготовить пакет (${BR.sel.size})</button></div>`;
 }
 
 function brBoundCandHtml(c) {
@@ -143,8 +166,10 @@ async function pBridge() {
     <div class="card"><h4>🦊 Спорные клипы</h4><p class="muted">Клипы, где нужен взгляд человека или Claude, собраны на отдельном экране: <a href="#/review">🔎 На проверку ИИ</a>.</p></div>
     <h3>2. Пакеты и ответы</h3>
     <div id="brlist"><p class="muted">Загрузка…</p></div>`;
-  BR.cand = await api("/api/exchange/candidates");
-  BR.cand.epochs.forEach((e) => { if (!e.excluded && !e.no_role) BR.sel.add(e.id); });
+  BR.cand = await api(brCandUrl());
+  // pre-ticked: epochs with the evidence first (they give the best answers), then the rest, up to the normal size of a package
+  const okc = BR.cand.epochs.filter((e) => !e.excluded && !e.no_role && e.needs !== "recheck");
+  [...okc.filter((e) => e.evidence && !e.evidence.stale), ...okc.filter((e) => !(e.evidence && !e.evidence.stale))].slice(0, BR_BUDGET.normal).forEach((e) => BR.sel.add(e.id));
   $("#brcand").innerHTML = brCandHtml(BR.cand);
   try {
     BR.bcand = await api("/api/exchange/boundary_candidates");
@@ -170,6 +195,10 @@ document.addEventListener("change", (e) => {
     if (cb.checked) BR.bsel.add(id); else BR.bsel.delete(id);
     $("#brbound").innerHTML = brBoundCandHtml(BR.bcand);
   } else if (e.target.id === "br-roleless") BR.roleless = e.target.checked;
+  else if (e.target.id === "br-all") {
+    BR.all = e.target.checked; BR.sel = new Set();
+    api(brCandUrl()).then((c) => { BR.cand = c; $("#brcand").innerHTML = brCandHtml(c); }).catch((er) => toast("❌ " + er.message));
+  }
 });
 
 document.addEventListener("click", async (e) => {
@@ -186,7 +215,7 @@ document.addEventListener("click", async (e) => {
         const p = await api("/api/exchange/create", { kind: "epochs", epoch_ids: ids, include_roleless: BR.roleless });
         toast("📤 Пакет готов");
         $("#brlist").dataset.sig = ""; await brRefresh();
-        BR.sel = new Set(); BR.cand = await api("/api/exchange/candidates"); $("#brcand").innerHTML = brCandHtml(BR.cand);
+        BR.sel = new Set(); BR.cand = await api(brCandUrl()); $("#brcand").innerHTML = brCandHtml(BR.cand);
         const el = document.querySelector(`[data-id="${p.id}"]`); if (el) el.scrollIntoView({ block: "center", behavior: "smooth" });
         break;
       }

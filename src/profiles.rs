@@ -291,12 +291,18 @@ pub fn role_list() -> Value {
 /// AI drafts of the camera's epochs by epoch id (none where the table does not exist yet).
 fn drafts(conn: &Connection, camera_id: i64) -> std::collections::HashMap<i64, Value> {
     let mut out = std::collections::HashMap::new();
-    let Ok(mut st) = conn.prepare("SELECT d.epoch_id,d.role,d.name,d.zones,d.source,d.note,d.created FROM epoch_drafts d JOIN epochs e ON e.id=d.epoch_id WHERE e.camera_id=?1") else { return out };
+    // `expected_alarm` is Claude's own estimate of the alarm share (a table of an older version has no such column)
+    let col = if conn.prepare("SELECT expected_alarm FROM epoch_drafts LIMIT 0").is_ok() { "d.expected_alarm" } else { "NULL" };
+    let Ok(mut st) = conn.prepare(&format!("SELECT d.epoch_id,d.role,d.name,d.zones,d.source,d.note,d.created,{col} FROM epoch_drafts d JOIN epochs e ON e.id=d.epoch_id WHERE e.camera_id=?1")) else { return out };
     let rows = st.query_map([camera_id], |r| {
-        Ok((r.get::<_, i64>(0)?, json!({ "role": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?, "zones": serde_json::from_str::<Value>(&r.get::<_, String>(3)?).unwrap_or(json!([])), "source": r.get::<_, String>(4)?, "note": r.get::<_, String>(5)?, "created": r.get::<_, i64>(6)? })))
+        Ok((r.get::<_, i64>(0)?, json!({ "role": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?, "zones": serde_json::from_str::<Value>(&r.get::<_, String>(3)?).unwrap_or(json!([])), "source": r.get::<_, String>(4)?, "note": r.get::<_, String>(5)?, "created": r.get::<_, i64>(6)?, "expected_alarm": r.get::<_, Option<f64>>(7)? })))
     });
     if let Ok(rows) = rows {
         out.extend(rows.flatten());
+    }
+    // the share of alarms the draft's zones would give (the "after" next to the epoch's own "before")
+    for (id, v) in out.iter_mut() {
+        v["alarm_after"] = crate::alarm::summary(conn, *id, Some(&v["zones"].to_string()));
     }
     out
 }
@@ -356,6 +362,7 @@ pub fn timeline(conn: &Connection, camera_id: i64) -> rusqlite::Result<Value> {
             "cloud_allowed": cloud_allowed(&e.role, e.no_cloud, e.cloud_ok), "confirmed": e.confirmed || i == 0, "origin": e.origin,
             "zones": serde_json::from_str::<Value>(&e.zones).unwrap_or(json!([])), "frames": frames, "samples": samples,
             "boundary": boundary, "score": e.score, "draft": drafts.get(&e.id).cloned().unwrap_or(Value::Null),
+            "alarm": crate::alarm::summary(conn, e.id, None),
             "inherited": e.inherited, "importance": importance(clips, files), "drift": weakest_inside(&gaps, (idx0, idx1), &rejects),
             "share_clips": if files > 0 { clips as f64 / files as f64 } else { 0.0 },
             "share_days": if total_days > 0 { active as f64 / total_days as f64 } else { 0.0 },
@@ -395,7 +402,7 @@ pub fn worklist(conn: &Connection) -> rusqlite::Result<Value> {
                 "clips": clips, "bytes": bytes, "name": e.name, "role": e.role, "confirmed": e.confirmed || i == 0, "origin": e.origin,
                 "zones": zones.len(), "plausible": kind("plausible"), "noise": kind("noise"), "inherited": e.inherited, "analysed": analysed,
                 "importance": importance(clips, files), "share_clips": if files > 0 { clips as f64 / files as f64 } else { 0.0 },
-                "drift": weakest_inside(&gaps, (idx0, idx1), &rejects), "frames": frames,
+                "drift": weakest_inside(&gaps, (idx0, idx1), &rejects), "frames": frames, "alarm": crate::alarm::summary(conn, e.id, None),
                 "needs_zones": matches!(e.role.as_str(), "" | "garden" | "coop" | "trap" | "street" | "other"),
             }));
         }
