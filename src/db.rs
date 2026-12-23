@@ -487,7 +487,13 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
 /// so the version is re-read inside an exclusive transaction.
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let version = |c: &Connection| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
-    if version(conn)? >= SCHEMA_VERSION {
+    let found = version(conn)?;
+    if found > SCHEMA_VERSION {
+        // Written by a newer program or by another branch: its tables may differ, so nothing is touched.
+        let text = format!("эта база создана другой версией программы (версия базы {found}, здесь {SCHEMA_VERSION}); укажите другой файл в camclean.toml, [storage] db");
+        return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISMATCH), Some(text)));
+    }
+    if found == SCHEMA_VERSION {
         return Ok(());
     }
     conn.execute_batch("BEGIN IMMEDIATE")?;
@@ -566,6 +572,15 @@ mod tests {
     use super::*;
 
     /// A database of the previous version: everything stays, the forced ban of the nursery goes.
+    #[test]
+    fn a_base_of_another_version_is_refused_and_left_alone() {
+        let c = Connection::open_in_memory().unwrap();
+        c.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        let e = migrate(&c).unwrap_err().to_string();
+        assert!(e.contains("другой версией программы"), "{e}");
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
     #[test]
     fn version_8_moves_to_9_and_only_the_forced_ban_is_lifted() {
         let c = Connection::open_in_memory().unwrap();
