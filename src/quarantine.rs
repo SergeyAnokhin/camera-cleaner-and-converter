@@ -111,12 +111,15 @@ impl Paths {
 pub fn plan(conn: &Connection, cfg: &Config, block_id: i64, except_marked: bool, reason: &str) -> Result<i64, String> {
     let e2s = |x: rusqlite::Error| x.to_string();
     let dry = !cfg.cleanup.is_live();
-    let (cam, epoch, status, risk): (i64, i64, String, String) = conn
-        .query_row("SELECT camera_id,epoch_id,status,risk FROM blocks WHERE id=?1", [block_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+    let (cam, epoch, status, waiting_except): (i64, i64, String, bool) = conn
+        .query_row("SELECT camera_id,epoch_id,status,except_marked FROM blocks WHERE id=?1", [block_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? == 1)))
         .map_err(|_| "блок не найден".to_string())?;
-    if status != "new" && status != "later" {
+    // An approval that waited (`blocks::approve`) was written down with its decision already.
+    let waited = status == "approved";
+    if status != "new" && status != "later" && !waited {
         return Err("По этому блоку решение уже принято".into());
     }
+    let except_marked = if waited { waiting_except } else { except_marked };
     let busy: i64 = conn.query_row("SELECT count(*) FROM quarantine_batches WHERE block_id=?1 AND state IN ('planned','moving')", [block_id], |r| r.get(0)).map_err(e2s)?;
     if busy > 0 {
         return Err("Перенос этого блока уже идёт".into());
@@ -157,14 +160,78 @@ pub fn plan(conn: &Connection, cfg: &Config, block_id: i64, except_marked: bool,
     if !dry {
         conn.execute("UPDATE blocks SET status='quarantined', decided=?2, batch_id=?3 WHERE id=?1", params![block_id, now, batch]).map_err(e2s)?;
     }
+    if waited {
+        return Ok(batch);
+    }
     // A dry approval is a decision too (stage M5 learns from it); the block itself stays open.
     conn.execute(
         "INSERT INTO decisions(block_id,camera_id,epoch_id,action,reason,marked,clips,bytes,features,at,mver,dry) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
         params![block_id, cam, epoch, if except_marked && marked > 0 { "approve_except" } else { "approve" }, reason, marked, items.len() as i64, bytes, features, now, crate::blocks::block_mver(conn, block_id), dry as i64],
     )
     .map_err(e2s)?;
-    let _ = risk;
     Ok(batch)
+}
+
+/// Moves every approved block to the quarantine, one after another (live mode only).
+/// `camera_id` = only this camera's. A person or an animal found in a block after its approval
+/// stays where it is: the user did not see it when saying yes.
+pub fn start_approved(job: Arc<StageJob>, cfg: Config, db_path: PathBuf, camera_id: Option<i64>) -> Result<usize, String> {
+    if !cfg.cleanup.is_live() {
+        return Err("Учебный режим: решения сохранены, файлы не тронуты. Чтобы переносить, включите боевой режим в Настройках".into());
+    }
+    let conn = db::open(&db_path).map_err(|e| e.to_string())?;
+    let ids: Vec<(i64, String, i64)> = conn
+        .prepare("SELECT b.id, c.name, b.clips FROM blocks b JOIN cameras c ON c.id=b.camera_id WHERE b.status='approved' AND (?1 IS NULL OR b.camera_id=?1) ORDER BY b.bytes DESC")
+        .and_then(|mut s| s.query_map([camera_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>())
+        .map_err(|e| e.to_string())?;
+    if ids.is_empty() {
+        return Err("Нет одобренных блоков, которые ждут переноса".into());
+    }
+    let n = ids.len();
+    job.begin("apply", 1, 0, vec![Unit { name: "перенос".into(), state: "working".into(), ..Default::default() }])?;
+    std::thread::spawn(move || {
+        if cfg.resources.prevent_sleep {
+            sys::keep_awake(true);
+        }
+        let r = move_approved(&job, &cfg, &db_path, &ids);
+        sys::keep_awake(false);
+        job.end(r);
+    });
+    Ok(n)
+}
+
+fn move_approved(job: &StageJob, cfg: &Config, db_path: &Path, ids: &[(i64, String, i64)]) -> Result<(), String> {
+    let conn = db::open(db_path).map_err(|e| e.to_string())?;
+    let mut problems = 0;
+    for (i, (id, camera, clips)) in ids.iter().enumerate() {
+        if job.cancelled() {
+            break;
+        }
+        job.restep(&format!("{}/{} · {camera}", i + 1, ids.len()), vec![Unit { name: format!("{camera} · блок {id}"), id: *id, state: "working".into(), total: *clips as u64, ..Default::default() }]);
+        job.add_todo(*clips as u64);
+        let found = conn
+            .execute(
+                "UPDATE block_clips SET marked=1 WHERE block_id=?1 AND keep=0 AND marked=0 AND (SELECT kind FROM blocks WHERE id=?1)<>'whole' AND EXISTS
+                   (SELECT 1 FROM detect d WHERE d.camera_id=block_clips.camera_id AND d.path=block_clips.path AND d.state=1 AND d.verdict IN ('person','animal'))",
+                [id],
+            )
+            .map_err(|e| e.to_string())?;
+        if found > 0 {
+            conn.execute("UPDATE blocks SET except_marked=1 WHERE id=?1", [id]).map_err(|e| e.to_string())?;
+            job.note(format!("{camera}, блок {id}: после одобрения найдены люди или звери ({found}) — эти клипы остаются"));
+        }
+        match plan(&conn, cfg, *id, false, "").and_then(|b| execute(job, cfg, db_path, Action::Apply, b)) {
+            Ok(()) => {}
+            Err(e) => {
+                problems += 1;
+                job.note(format!("{camera}, блок {id}: {e}"));
+            }
+        }
+    }
+    if problems > 0 {
+        return Err(format!("Не перенесено блоков: {problems} (причины в подробностях)"));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- the job
@@ -696,6 +763,35 @@ mod tests {
         assert_eq!((live, dry), (0, 1), "the dry approval is kept for learning only");
         let missing: i64 = conn.query_row("SELECT count(*) FROM files WHERE missing<>0", [], |r| r.get(0)).unwrap();
         assert_eq!(missing, 0);
+    }
+
+    #[test]
+    fn an_approval_waits_can_be_taken_back_and_then_moves_without_a_second_decision() {
+        let sb = Sandbox::new("wait");
+        let (conn, block) = world(&sb, 5);
+        let status = |c: &Connection| c.query_row("SELECT status FROM blocks WHERE id=1", [], |r| r.get::<_, String>(0)).unwrap();
+        let decisions = |c: &Connection| c.query_row("SELECT count(*) FROM decisions", [], |r| r.get::<_, i64>(0)).unwrap();
+        crate::blocks::approve(&conn, block, false, true).unwrap();
+        assert_eq!((status(&conn).as_str(), decisions(&conn)), ("approved", 1));
+        assert!(crate::blocks::approve(&conn, block, false, true).is_err(), "decided once");
+        crate::blocks::undo(&conn, block).unwrap();
+        assert_eq!((status(&conn).as_str(), decisions(&conn)), ("new", 0));
+        crate::blocks::approve(&conn, block, false, true).unwrap();
+        // the training mode refuses to move anything
+        let job = Arc::new(StageJob::default());
+        assert!(start_approved(job.clone(), sb.cfg(false), sb.db(), None).unwrap_err().contains("Учебный"));
+        assert!(on_share(&sb, "2022Y08M14D21H/00M00S00.mp4"));
+        // a fox turned up after the approval: its clip stays
+        conn.execute("INSERT INTO detect(camera_id,path,ts,epoch_id,hash,model,mode,state,verdict,at) VALUES(1,'2022Y08M14D21H/03M00S00.mp4',0,1,'h','m',0,1,'animal',0)", []).unwrap();
+        assert_eq!(start_approved(job.clone(), sb.cfg(true), sb.db(), Some(1)).unwrap(), 1);
+        while job.running() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let st = job.snapshot();
+        assert!(st.error.is_empty(), "{}", st.error);
+        assert!(on_share(&sb, "2022Y08M14D21H/03M00S00.mp4") && !on_share(&sb, "2022Y08M14D21H/00M00S00.mp4"));
+        assert_eq!((status(&conn).as_str(), decisions(&conn)), ("quarantined", 1));
+        assert!(crate::blocks::undo(&conn, block).unwrap_err().contains("карантина"));
     }
 
     #[test]

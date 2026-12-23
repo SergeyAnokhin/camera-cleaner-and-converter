@@ -9,6 +9,8 @@
 /cache/
 /profiles/
 /backup/
+/packs/
+/films/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm

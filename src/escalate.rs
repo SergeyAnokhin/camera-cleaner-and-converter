@@ -6,8 +6,8 @@
 //!
 //! 1. **Ollama** on this PC (free, slow) answers every doubtful clip.
 //! 2. **Cloud** (Gemini) gets what the local model could not decide and what matters most
-//!    (a possible predator), only from epochs that may leave the PC, and only while the money
-//!    spent stays under the hard cap. `cloud = "dry"` (default) builds the pictures and the
+//!    (a possible predator), only frames on which the local detector sees no person (`people.rs`),
+//!    and only while the money spent stays under the hard cap. `cloud = "dry"` (default) builds the pictures and the
 //!    forecast but sends nothing.
 //!
 //! Every request is written before it is sent (the reserved cost counts against the budget) and
@@ -17,6 +17,7 @@ use crate::ai::{self, Cell};
 use crate::config::Config;
 use crate::grid;
 use crate::motion::AnErr;
+use crate::people::{self, Gate};
 use crate::providers::{self, Provider};
 use crate::stage::{share_alive, wait_for_share, StageJob, Unit};
 use crate::{db, sys};
@@ -42,13 +43,16 @@ pub struct Item {
     pub epoch_id: i64,
     pub role: String,
     pub dhash: String,
-    /// The detector's best class (a person-like box keeps a clip local unless allowed).
+    /// The detector's best class (a person-like box keeps a clip local).
     pub cls: Option<String>,
     pub t: f64,
     pub bbox: Option<[f32; 4]>,
     pub map: Option<Vec<u8>>,
     /// The epoch's method (stage M5): its question version, threshold and distrusted classes.
     pub method: crate::method::Method,
+    /// The frame of this clip was shown to the person gate and nobody is on it. Set only where the
+    /// picture is built (`picture`); without it nothing leaves the PC.
+    pub clean: bool,
 }
 
 impl Item {
@@ -93,6 +97,7 @@ pub fn queue(conn: &Connection, epochs: Option<&[i64]>) -> rusqlite::Result<Vec<
             },
             map: r.get(15)?,
             method: crate::method::Method::parse(&r.get::<_, String>(16)?),
+            clean: false,
         })
     })?;
     let mut out = Vec::new();
@@ -156,7 +161,7 @@ pub fn cloud_skip(conn: &Connection, cfg: &Config, it: &Item, refusals: &HashMap
     if refusals.get(&it.epoch_id).cloned().flatten().is_some() {
         return Ok(Some("epoch"));
     }
-    if it.person_like() && !cfg.ai.cloud_people {
+    if it.person_like() {
         return Ok(Some("person"));
     }
     if answered(conn, it, "gemini", &cfg.ai.gemini.model)? {
@@ -186,7 +191,8 @@ pub fn ask_checked(conn: &Connection, cfg: &Config, p: &dyn Provider, items: &[I
 }
 
 /// The one gate every picture passes before it may leave the PC (a synchronous request and a
-/// batch alike): the cloud is switched on, every clip's epoch is allowed to go, nobody is a person.
+/// batch alike): the cloud is switched on, every clip's epoch is allowed to go, and the local
+/// detector has looked at every frame and found nobody.
 pub fn check_cloud(conn: &Connection, cfg: &Config, items: &[Item]) -> Result<(), String> {
     if cfg.ai.cloud_mode() != "on" {
         return Err("облачный ИИ не включён (Настройки → ИИ)".into());
@@ -195,8 +201,8 @@ pub fn check_cloud(conn: &Connection, cfg: &Config, items: &[Item]) -> Result<()
         if let Some(why) = ai::epoch_refusal(conn, cfg, it.epoch_id) {
             return Err(format!("отказ отправки в облако: {} — {why}", it.camera));
         }
-        if it.person_like() && !cfg.ai.cloud_people {
-            return Err("отказ отправки в облако: на кадре может быть человек".into());
+        if it.person_like() || !it.clean {
+            return Err("отказ отправки в облако: кадр не проверен на людей или на нём может быть человек".into());
         }
     }
     Ok(())
@@ -213,7 +219,7 @@ pub struct Picture {
     pub failed: Vec<(Item, String)>,
 }
 
-fn grab_with_share_wait(job: &StageJob, root: &Path, ffmpeg: &str, clip: &Path, t: f64) -> Result<Vec<u8>, AnErr> {
+pub(crate) fn grab_with_share_wait(job: &StageJob, root: &Path, ffmpeg: &str, clip: &Path, t: f64) -> Result<Vec<u8>, AnErr> {
     let mut failures = 0;
     loop {
         match grid::grab_one(ffmpeg, clip, t, &|| job.cancelled()) {
@@ -237,9 +243,12 @@ fn grab_with_share_wait(job: &StageJob, root: &Path, ffmpeg: &str, clip: &Path, 
 }
 
 /// Reads one frame per clip (in parallel, `workers` at a time) and builds the numbered grid.
-fn picture(job: &StageJob, cfg: &Config, batch: &[Item], provider: &str, model: &str, prompt: &str) -> Result<Picture, AnErr> {
+/// `gate`: the picture is meant for a cloud; frames with a person (or not checkable) are left out.
+pub(crate) fn picture(job: &StageJob, cfg: &Config, batch: &[Item], provider: &str, model: &str, prompt: &str, gate: Option<(&Connection, &mut Gate)>) -> Result<Picture, AnErr> {
+    type Cell2 = (Vec<u8>, Vec<u8>);
+    let guarded = gate.is_some();
     let root = PathBuf::from(&cfg.archive.root);
-    let frames: Mutex<Vec<Option<Result<Vec<u8>, String>>>> = Mutex::new(vec![None; batch.len()]);
+    let frames: Mutex<Vec<Option<Result<Cell2, String>>>> = Mutex::new(vec![None; batch.len()]);
     let next = AtomicUsize::new(0);
     let cancelled = AtomicUsize::new(0);
     std::thread::scope(|s| {
@@ -252,7 +261,7 @@ fn picture(job: &StageJob, cfg: &Config, batch: &[Item], provider: &str, model: 
                 let it = &batch[i];
                 let clip = root.join(&it.camera).join(&it.path);
                 let r = match grab_with_share_wait(job, &root, &cfg.tools.ffmpeg, &clip, it.t) {
-                    Ok(f) => Ok(grid::cell(&f, grid::crop_rect(it.bbox, it.map.as_deref().and_then(grid::hot_spot)))),
+                    Ok(f) => Ok((grid::cell(&f, grid::crop_rect(it.bbox, it.map.as_deref().and_then(grid::hot_spot))), if guarded { f } else { Vec::new() })),
                     Err(AnErr::Cancelled) => {
                         cancelled.fetch_add(1, Ordering::SeqCst);
                         return;
@@ -269,10 +278,19 @@ fn picture(job: &StageJob, cfg: &Config, batch: &[Item], provider: &str, model: 
     let mut items = Vec::new();
     let mut cells = Vec::new();
     let mut failed = Vec::new();
+    let mut gate = gate;
     for (it, f) in batch.iter().zip(frames.into_inner().unwrap()) {
         match f {
-            Some(Ok(c)) => {
-                items.push(it.clone());
+            Some(Ok((c, frame))) => {
+                let mut it = it.clone();
+                if let Some((conn, g)) = gate.as_mut() {
+                    if let Err(why) = g.check(conn, &people::frame_key(it.camera_id, &it.path, it.t), &frame, people::care_for(&it.role)) {
+                        failed.push((it, format!("🔒 {why}")));
+                        continue;
+                    }
+                    it.clean = true;
+                }
+                items.push(it);
                 cells.push(c);
             }
             Some(Err(m)) => failed.push((it.clone(), m)),
@@ -301,19 +319,19 @@ fn record(conn: &Connection, cfg: &Config, req: i64, p: &dyn Provider, pic: &Pic
 
 /// What the verdicts of a request need to know about a clip (kept in `ai_batch_items` while a
 /// batch is waiting, so the answer can be written after a restart).
-#[derive(Clone, Debug)]
-struct Rec {
-    camera_id: i64,
-    path: String,
-    ts: i64,
-    epoch_id: i64,
-    pver: String,
-    dhash: String,
-    min_conf: Option<f64>,
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Rec {
+    pub camera_id: i64,
+    pub path: String,
+    pub ts: i64,
+    pub epoch_id: i64,
+    pub pver: String,
+    pub dhash: String,
+    pub min_conf: Option<f64>,
 }
 
 impl Rec {
-    fn of(it: &Item) -> Rec {
+    pub fn of(it: &Item) -> Rec {
         Rec { camera_id: it.camera_id, path: it.path.clone(), ts: it.ts, epoch_id: it.epoch_id, pver: it.pver().to_string(), dhash: it.dhash.clone(), min_conf: it.method.min_conf() }
     }
 }
@@ -324,35 +342,38 @@ impl Rec {
 #[allow(clippy::too_many_arguments)]
 fn record_rows(conn: &Connection, cfg: &Config, req: i64, provider: &str, model: &str, hash: &str, recs: &[Rec], cells: &[Cell], reply: &providers::Reply) -> rusqlite::Result<usize> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
-    let r = (|| {
-        let opened = conn.execute(
-            "UPDATE ai_requests SET state='ok', tokens_in=?2, tokens_out=?3, cost_eur=?4, ms=?5 WHERE id=?1 AND state IN ('sending','batch')",
-            params![req, reply.tokens_in, reply.tokens_out, reply.cost_eur, reply.ms],
-        )?;
-        if opened == 0 {
-            return Ok(0);
-        }
-        let share = reply.cost_eur / recs.len().max(1) as f64;
-        let mut resolved = 0;
-        for (it, c) in recs.iter().zip(cells) {
-            let ok = ai::resolves(c, it.min_conf.unwrap_or(cfg.ai.min_conf));
-            resolved += ok as usize;
-            conn.execute(
-                "INSERT INTO ai_verdicts(camera_id,path,ts,epoch_id,request_id,cell,provider,model,pver,dhash,cls,species,conf,text,resolved,cost_eur,req_hash,at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
-                params![it.camera_id, it.path, it.ts, it.epoch_id, req, c.n as i64, provider, model, it.pver, it.dhash, c.cls, c.species, c.conf, c.note, ok as i64, share, hash, db::now()],
-            )?;
-            ai::apply_effective(conn, it.camera_id, &it.path)?;
-        }
-        Ok(resolved)
-    })();
-    match r {
+    match write_rows(conn, cfg, req, provider, model, hash, recs, cells, reply) {
         Ok(n) => conn.execute_batch("COMMIT").map(|_| n),
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK");
             Err(e)
         }
     }
+}
+
+/// The rows themselves; the caller holds the transaction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_rows(conn: &Connection, cfg: &Config, req: i64, provider: &str, model: &str, hash: &str, recs: &[Rec], cells: &[Cell], reply: &providers::Reply) -> rusqlite::Result<usize> {
+    let opened = conn.execute(
+        "UPDATE ai_requests SET state='ok', tokens_in=?2, tokens_out=?3, cost_eur=?4, ms=?5 WHERE id=?1 AND state IN ('sending','batch')",
+        params![req, reply.tokens_in, reply.tokens_out, reply.cost_eur, reply.ms],
+    )?;
+    if opened == 0 {
+        return Ok(0);
+    }
+    let share = reply.cost_eur / recs.len().max(1) as f64;
+    let mut resolved = 0;
+    for (it, c) in recs.iter().zip(cells) {
+        let ok = ai::resolves(c, it.min_conf.unwrap_or(cfg.ai.min_conf));
+        resolved += ok as usize;
+        conn.execute(
+            "INSERT INTO ai_verdicts(camera_id,path,ts,epoch_id,request_id,cell,provider,model,pver,dhash,cls,species,conf,text,resolved,cost_eur,req_hash,at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+            params![it.camera_id, it.path, it.ts, it.epoch_id, req, c.n as i64, provider, model, it.pver, it.dhash, c.cls, c.species, c.conf, c.note, ok as i64, share, hash, db::now()],
+        )?;
+        ai::apply_effective(conn, it.camera_id, &it.path)?;
+    }
+    Ok(resolved)
 }
 
 fn begin_request(conn: &Connection, p_id: &str, model: &str, state: &str, pic: &Picture, est: f64) -> rusqlite::Result<i64> {
@@ -364,7 +385,7 @@ fn begin_request(conn: &Connection, p_id: &str, model: &str, state: &str, pic: &
 }
 
 /// Batches of at most nine clips of the same epoch (the question names the camera's role).
-fn batches(items: &[Item]) -> Vec<Vec<Item>> {
+pub(crate) fn batches(items: &[Item]) -> Vec<Vec<Item>> {
     let mut by_epoch: Vec<(i64, Vec<Item>)> = Vec::new();
     for it in items {
         match by_epoch.iter_mut().find(|(e, _)| *e == it.epoch_id) {
@@ -466,7 +487,7 @@ pub(crate) fn run(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, items: Vec<
                             break;
                         }
                         let prompt = ai::prompt_for(b[0].pver(), b.len(), &b[0].role);
-                        let pic = match picture(job, cfg, &b, ol.id(), ol.model(), &prompt) {
+                        let pic = match picture(job, cfg, &b, ol.id(), ol.model(), &prompt, None) {
                             Ok(p) => p,
                             Err(AnErr::Cancelled) => break,
                             Err(AnErr::Failed(m)) => {
@@ -558,7 +579,14 @@ pub(crate) fn run(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, items: Vec<
         job.unit(1, |u| u.total = cands.len() as u64);
         // What one request costs the way it would be sent (a batch: at the discounted price).
         let est = ai::est_request_eur(&conn, cfg) * cfg.ai.gemini.price_factor();
-        if cands.is_empty() {
+        let mut gate = if cands.is_empty() { Gate::none() } else { Gate::open(cfg) };
+        if let Some(why) = gate.closed_why().filter(|_| !cands.is_empty()) {
+            job.unit(1, |u| {
+                u.state = "error".into();
+                u.message = why.clone();
+            });
+            note(job, format!("🔒 {why}"));
+        } else if cands.is_empty() {
             job.unit(1, |u| {
                 u.state = "done".into();
                 u.message = "в облако отправлять нечего".into();
@@ -571,7 +599,7 @@ pub(crate) fn run(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, items: Vec<
                     break;
                 }
                 let prompt = ai::prompt_for(b[0].pver(), b.len(), &b[0].role);
-                match picture(job, cfg, &b, "gemini", &cfg.ai.gemini.model, &prompt) {
+                match picture(job, cfg, &b, "gemini", &cfg.ai.gemini.model, &prompt, Some((&conn, &mut gate))) {
                     Ok(pic) if !pic.items.is_empty() => {
                         begin_request(&conn, "gemini", &cfg.ai.gemini.model, "dry", &pic, est).map_err(e2s)?;
                         n += 1;
@@ -605,8 +633,8 @@ pub(crate) fn run(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, items: Vec<
                     });
                     note(job, msg);
                 }
-                Ok(g) if cfg.ai.gemini.batch => cloud_pass_batch(job, cfg, &conn, &g, &cands, est).map_err(e2s)?,
-                Ok(g) => cloud_pass(job, cfg, &conn, &g, &cands, est).map_err(e2s)?,
+                Ok(g) if cfg.ai.gemini.batch => cloud_pass_batch(job, cfg, &conn, &g, &cands, est, &mut gate).map_err(e2s)?,
+                Ok(g) => cloud_pass(job, cfg, &conn, &g, &cands, est, &mut gate).map_err(e2s)?,
             }
         }
     }
@@ -620,7 +648,7 @@ pub(crate) fn run(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, items: Vec<
     Ok(())
 }
 
-fn cloud_pass(job: &StageJob, cfg: &Config, conn: &Connection, g: &dyn Provider, cands: &[Item], est: f64) -> rusqlite::Result<()> {
+fn cloud_pass(job: &StageJob, cfg: &Config, conn: &Connection, g: &dyn Provider, cands: &[Item], est: f64, gate: &mut Gate) -> rusqlite::Result<()> {
     job.unit(1, |u| u.state = "working".into());
     let (mut asked, mut resolved, mut fails) = (0usize, 0usize, 0);
     let mut capped = false;
@@ -629,14 +657,14 @@ fn cloud_pass(job: &StageJob, cfg: &Config, conn: &Connection, g: &dyn Provider,
             break;
         }
         // Hard cap: the money already spent and reserved, plus this request, must fit.
-        let spent = ai::spent(conn, "gemini")?;
+        let spent = ai::spent_cloud(conn)?;
         if spent + est > cfg.ai.budget_eur {
             capped = true;
             note(job, format!("💶 потолок бюджета: потрачено {spent:.4} € из {:.2} € — облако выключено до конца прохода, Ollama работает дальше", cfg.ai.budget_eur));
             break;
         }
         let prompt = ai::prompt_for(b[0].pver(), b.len(), &b[0].role);
-        let pic = match picture(job, cfg, &b, g.id(), g.model(), &prompt) {
+        let pic = match picture(job, cfg, &b, g.id(), g.model(), &prompt, Some((conn, &mut *gate))) {
             Ok(p) => p,
             Err(AnErr::Cancelled) => break,
             Err(AnErr::Failed(m)) => {
@@ -677,7 +705,7 @@ fn cloud_pass(job: &StageJob, cfg: &Config, conn: &Connection, g: &dyn Provider,
             }
         }
     }
-    let spent = ai::spent(conn, "gemini")?;
+    let spent = ai::spent_cloud(conn)?;
     job.unit(1, |u| {
         u.state = if job.cancelled() { "stopped".into() } else { "done".into() };
         u.message = format!("запросов {asked}, решено {resolved}, потрачено всего {spent:.4} €{}", if capped { " · потолок достигнут" } else { "" });
@@ -837,7 +865,7 @@ impl PassTotals {
     }
 }
 
-fn cloud_pass_batch(job: &StageJob, cfg: &Config, conn: &Connection, g: &providers::Gemini, cands: &[Item], est: f64) -> rusqlite::Result<()> {
+fn cloud_pass_batch(job: &StageJob, cfg: &Config, conn: &Connection, g: &providers::Gemini, cands: &[Item], est: f64, gate: &mut Gate) -> rusqlite::Result<()> {
     job.unit(1, |u| u.state = "working".into());
     let mut tot = PassTotals::default();
     let mut capped = false;
@@ -848,14 +876,14 @@ fn cloud_pass_batch(job: &StageJob, cfg: &Config, conn: &Connection, g: &provide
             break;
         }
         // Hard cap: the money already spent or reserved, plus what is queued here, plus this request.
-        let spent = ai::spent(conn, "gemini")?;
+        let spent = ai::spent_cloud(conn)?;
         if spent + reserved + est > cfg.ai.budget_eur {
             capped = true;
             note(job, format!("💶 потолок бюджета: потрачено и зарезервировано {:.4} € из {:.2} € — остальное в облако не уходит, Ollama работает дальше", spent + reserved, cfg.ai.budget_eur));
             break;
         }
         let prompt = ai::prompt_for(b[0].pver(), b.len(), &b[0].role);
-        let pic = match picture(job, cfg, &b, g.id(), g.model(), &prompt) {
+        let pic = match picture(job, cfg, &b, g.id(), g.model(), &prompt, Some((conn, &mut *gate))) {
             Ok(p) => p,
             Err(AnErr::Cancelled) => break,
             Err(AnErr::Failed(m)) => {
@@ -893,7 +921,7 @@ fn cloud_pass_batch(job: &StageJob, cfg: &Config, conn: &Connection, g: &provide
             tot.flush(job, cfg, conn, g, &mut chunk);
         }
     }
-    let spent = ai::spent(conn, "gemini")?;
+    let spent = ai::spent_cloud(conn)?;
     job.unit(1, |u| {
         u.state = if job.cancelled() { "stopped".into() } else if tot.failed { "error".into() } else { "done".into() };
         u.message = format!(
@@ -1216,13 +1244,13 @@ pub fn overview(conn: &Connection, cfg: &Config) -> rusqlite::Result<Value> {
     };
     let counts: (i64, i64) = conn.query_row("SELECT coalesce(sum(provider='ollama' AND state='ok'),0), coalesce(sum(provider='gemini' AND state='ok'),0) FROM ai_requests", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let (key_ok, key_src) = providers::gemini_key_source(&cfg.ai.gemini);
-    let g_spent = spent.get("gemini").copied().unwrap_or(0.0);
+    let g_spent = ai::spent_cloud(conn)?;
     Ok(json!({
         "epochs": epochs, "pver": ai::PVER, "per_grid": PER_GRID,
         "local": { "enabled": cfg.ai.ollama.enabled, "model": cfg.ai.ollama.model, "url": cfg.ai.ollama.url, "left": local_left, "requests": local_req, "secs_per_request": secs, "eta_secs": local_req as f64 * secs, "done_requests": counts.0 },
         "cloud": { "mode": cfg.ai.cloud_mode(), "model": cfg.ai.gemini.model, "requests": cloud_req, "est_request_eur": est, "est_eur": cloud_req as f64 * est,
                    "spent_eur": g_spent, "budget_eur": cfg.ai.budget_eur, "left_eur": (cfg.ai.budget_eur - g_spent).max(0.0), "key_ok": key_ok, "key_source": key_src,
-                   "people": cfg.ai.cloud_people, "done_requests": counts.1,
+                   "person_conf": cfg.ai.person_conf, "done_requests": counts.1,
                    "batch": cfg.ai.gemini.batch, "batch_discount": cfg.ai.gemini.batch_discount, "est_request_full_eur": est_full,
                    "waiting": batch_waiting(conn)?, "batches": batch_list(conn)? },
         "spent": spent, "min_conf": cfg.ai.min_conf, "requests": requests,
@@ -1281,7 +1309,7 @@ mod tests {
     }
 
     fn item(epoch: i64, cls: &str) -> Item {
-        Item { camera_id: 1, camera: "cam".into(), path: "a.mp4".into(), ts: 0, epoch_id: epoch, role: String::new(), dhash: "h".into(), cls: Some(cls.into()), t: 1.0, bbox: None, map: None, method: Default::default() }
+        Item { camera_id: 1, camera: "cam".into(), path: "a.mp4".into(), ts: 0, epoch_id: epoch, role: String::new(), dhash: "h".into(), cls: Some(cls.into()), t: 1.0, bbox: None, map: None, method: Default::default(), clean: true }
     }
 
     fn cloud_cfg(url: &str) -> Config {
@@ -1294,41 +1322,40 @@ mod tests {
     const OK: &str = r#"{"candidates":[{"content":{"parts":[{"text":"{\"cells\":[]}"}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}"#;
 
     #[test]
-    fn nursery_frames_never_reach_the_cloud_even_when_the_caller_asks() {
+    fn any_room_may_go_but_only_frames_the_gate_has_passed() {
         let m = mock::serve(200, OK);
         let cfg = cloud_cfg(&m.url);
         let conn = db();
         let g = providers::Gemini::with_key(&cfg, "k");
-        // a picture mixing a coop clip with one nursery clip is refused as a whole
-        let e = ask_checked(&conn, &cfg, &g, &[item(11, "sheep"), item(10, "cat")], b"jpeg", "q").unwrap_err();
-        assert!(e.contains("детская"), "{e}");
-        // the settings list being empty does not open the nursery either
-        let mut open = cfg.clone();
-        open.ai.never_cloud_roles.clear();
-        conn.execute("UPDATE epochs SET cloud_ok=1 WHERE id=10", []).unwrap();
-        assert!(ask_checked(&conn, &open, &g, &[item(10, "cat")], b"jpeg", "q").is_err());
+        let unseen = |epoch| Item { clean: false, ..item(epoch, "cat") };
+        for e in [10, 11, 12] {
+            assert!(ask_checked(&conn, &cfg, &g, &[unseen(e)], b"j", "q").is_err(), "a frame nobody has checked for people stays, epoch {e}");
+        }
+        // one unchecked frame holds the whole picture back
+        assert!(ask_checked(&conn, &cfg, &g, &[item(11, "sheep"), unseen(10)], b"j", "q").is_err());
+        assert!(ask_checked(&conn, &cfg, &g, &[item(12, "person")], b"j", "q").is_err(), "a person-like box stays local");
         assert_eq!(m.hits.load(Ordering::SeqCst), 0, "nothing was sent");
-        // a coop clip goes
-        assert!(ask_checked(&conn, &cfg, &g, &[item(11, "sheep")], b"jpeg", "q").is_ok());
-        assert_eq!(m.hits.load(Ordering::SeqCst), 1);
+        assert!(ask_checked(&conn, &cfg, &g, &[item(10, "cat")], b"j", "q").is_ok(), "an empty nursery frame may go");
+        assert!(ask_checked(&conn, &cfg, &g, &[item(12, "cat")], b"j", "q").is_ok());
+        assert_eq!(m.hits.load(Ordering::SeqCst), 2);
     }
 
     #[test]
-    fn rooms_people_and_a_switched_off_cloud_stay_local() {
+    fn the_users_ban_and_a_switched_off_cloud_are_obeyed() {
         let m = mock::serve(200, OK);
         let cfg = cloud_cfg(&m.url);
         let conn = db();
         let g = providers::Gemini::with_key(&cfg, "k");
-        assert!(ask_checked(&conn, &cfg, &g, &[item(12, "cat")], b"j", "q").is_err(), "a room without consent");
-        conn.execute("UPDATE epochs SET cloud_ok=1 WHERE id=12", []).unwrap();
-        assert!(ask_checked(&conn, &cfg, &g, &[item(12, "cat")], b"j", "q").is_ok(), "a room with consent");
         conn.execute("UPDATE epochs SET no_cloud=1 WHERE id=11", []).unwrap();
         assert!(ask_checked(&conn, &cfg, &g, &[item(11, "cat")], b"j", "q").is_err(), "the epoch's own ban, read at send time");
-        assert!(ask_checked(&conn, &cfg, &g, &[item(12, "person")], b"j", "q").is_err(), "a person-like box stays local");
+        let mut never = cfg.clone();
+        never.ai.never_cloud_roles = vec!["nursery".into()];
+        let e = ask_checked(&conn, &never, &g, &[item(12, "cat"), item(10, "cat")], b"j", "q").unwrap_err();
+        assert!(e.contains("роль запрещена"), "{e}");
         let mut dry = cfg.clone();
         dry.ai.cloud = "dry".into();
         assert!(ask_checked(&conn, &dry, &g, &[item(12, "cat")], b"j", "q").is_err(), "dry run sends nothing");
-        assert_eq!(m.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(m.hits.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1456,7 +1483,7 @@ mod tests {
             conn.query_row("SELECT cls, provider, conf, cost_eur, request_id FROM ai_verdicts", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap();
         assert_eq!((cls.as_str(), prov.as_str(), req), ("predator", "gemini", first_request_id(&conn)));
         assert!((conf - 0.9).abs() < 1e-9);
-        let want = (1000.0 * 0.10 + 100.0 * 0.40) / 1e6 * 0.95 * 0.5;
+        let want = (1000.0 * 0.25 + 100.0 * 1.50) / 1e6 * 0.95 * 0.5;
         assert!((cost - want).abs() < 1e-12, "the batch price: half of the normal one ({cost} vs {want})");
         let (rs, rc): (String, f64) = conn.query_row("SELECT state, cost_eur FROM ai_requests", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(rs, "ok");
@@ -1478,9 +1505,10 @@ mod tests {
         let conn = db();
         let g = providers::Gemini::with_key(&cfg, "test-key");
         let job = StageJob::default();
-        // a picture mixing a coop clip with a nursery clip, a person-like clip, a room without consent
+        // a picture with one unchecked frame, a person-like clip, an epoch the user banned
+        conn.execute("UPDATE epochs SET no_cloud=1 WHERE id=12", []).unwrap();
         let (a, b, c) = (
-            queued(vec![item_at(11, "sheep", "1.mp4"), item_at(10, "cat", "2.mp4")], "1", 0.001),
+            queued(vec![item_at(11, "sheep", "1.mp4"), Item { clean: false, ..item_at(10, "cat", "2.mp4") }], "1", 0.001),
             queued(vec![item_at(11, "person", "3.mp4")], "2", 0.001),
             queued(vec![item_at(12, "cat", "4.mp4")], "3", 0.001),
         );
@@ -1598,8 +1626,8 @@ mod tests {
         let conn = db();
         let cfg = Config::default();
         conn.execute_batch(
-            "INSERT INTO ai_batches(id,provider,model,state,requests,discount,created) VALUES (1,'gemini','gemini-2.5-flash-lite','ok',1,0.5,0);
-             INSERT INTO ai_requests(provider,model,state,clips,hash,est_eur,cost_eur,at,batch_id) VALUES ('gemini','gemini-2.5-flash-lite','ok',9,'h',0.001,0.002,0,1);",
+            "INSERT INTO ai_batches(id,provider,model,state,requests,discount,created) VALUES (1,'gemini','gemini-3.1-flash-lite','ok',1,0.5,0);
+             INSERT INTO ai_requests(provider,model,state,clips,hash,est_eur,cost_eur,at,batch_id) VALUES ('gemini','gemini-3.1-flash-lite','ok',9,'h',0.001,0.002,0,1);",
         )
         .unwrap();
         let full = ai::est_request_eur(&conn, &cfg);

@@ -1,7 +1,7 @@
 "use strict";
 // camclean web UI: "is the AI ready?" panel (green ticks for YOLO, Ollama model, Gemini key).
 // Any <div data-aistatus></div> on a screen is filled by itself (also after the screen redraws).
-// Loaded after guide.js; uses api, esc, $ from app.js. Prefix ais*.
+// Uses api, esc, $ from app.js. Prefix ais*.
 
 const AIS_ICON = { ok: "✅", warn: "🟡", bad: "❌", off: "⚪" };
 let aisBusy = false, aisLast = null;
@@ -16,11 +16,12 @@ function aisHtml(d) {
   const gx = `<br><span class="muted">🔑 ключ: ${g.key_ok ? "✅ найден" : "❌ не найден"} (${esc(g.key_source)}) · режим: ${modes[g.mode] || esc(g.mode)} · модель ${esc(g.model)} · потолок ${esc(g.budget_eur)} €</span>
     <br><button data-ais="gcheck" ${g.key_ok ? "" : "disabled"} title="Спрашивает у Google только описание модели: кадры не отправляются, денег не стоит">🔍 Проверить, что Google принимает ключ</button> <span id="ais-gres" class="muted"></span>`;
   const ox = o.state === "bad" && o.vision && o.vision.length ? `<br><span class="muted">Уже установлены модели со зрением: ${o.vision.map((m) => `<span class="mono">${esc(m)}</span>`).join(", ")}</span>` : "";
-  const all = [d.yolo.state, o.state, g.state].filter((s) => s !== "off");
+  const all = [d.yolo.state, d.megadetector.state, o.state, g.state].filter((s) => s !== "off");
   const head = all.every((s) => s === "ok") ? "🟢 Всё готово" : all.includes("bad") ? "🔴 Есть что настроить" : "🟡 Работает, есть замечания";
   return `<div class="card ais"><div class="ais-h"><b>🚦 Готовность нейросетей</b> <span class="badge ${all.includes("bad") ? "bad" : all.every((s) => s === "ok") ? "ok" : "warn"}">${head}</span>
       <button data-ais="refresh" title="Проверить заново">🔄</button></div>
     ${aisRow("🎯", "YOLO: люди и звери (на этом ПК)", d.yolo, `<br><span class="muted mono">${esc(d.yolo.path)}</span>`)}
+    ${aisRow("🐾", "MegaDetector: звери (на этом ПК)", d.megadetector, `<br><span class="muted mono">${esc(d.megadetector.path)}</span>`)}
     ${aisRow("🖥️", `Ollama: ${esc(o.model || "")}`, o, ox)}
     ${aisRow("☁️", "Gemini (облако)", g, gx)}</div>`;
 }

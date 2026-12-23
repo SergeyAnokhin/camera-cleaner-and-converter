@@ -1,5 +1,5 @@
 "use strict";
-// camclean web UI (M0 + M1): overview, stages, camera details, epochs, settings (guide: guide.js). M2 screens are in m2.js, M3 (findings) in m3.js. No dependencies.
+// camclean web UI (M0 + M1): overview, stages, camera details, epochs, settings. The path of a camera is in flow.js, the cards in deck.js. M2 screens are in m2.js, M3 (findings) in m3.js. No dependencies.
 
 const $ = (s, r = document) => r.querySelector(s);
 const view = $("#view");
@@ -147,6 +147,7 @@ const kpi = (v, label, extra = "", cls = "") => `<div class="kpi ${cls}"><b>${v}
 function renderJobBar() {
   const el = $("#jobbar");
   const m6 = m6JobBar();
+  if (m6 === "") { el.className = ""; el.innerHTML = ""; return; }
   if (m6) { el.className = "on"; el.innerHTML = m6; return; }
   const m2 = m2JobBar();
   if (m2) { el.className = "on"; el.innerHTML = m2; return; }
@@ -187,7 +188,9 @@ async function poll() {
     }
     if (route.page === "quarantine" && AJOB.running) await pQuarantine();
     await m6Tick(route);
-    if (lastRunning && !running && route.page !== "epoch") await render(); // finished: refresh numbers
+    await flTick(route);
+    const editing = route.page === "epoch" || route.page === "deck" || (route.page === "cam" && /\/places$/.test(route.arg));
+    if (lastRunning && !running && !editing) await render(); // finished: refresh numbers
     lastRunning = running;
   } catch (e) { /* server restarting */ }
   pollTimer = setTimeout(poll, lastRunning ? 1000 : 5000);
@@ -197,19 +200,20 @@ async function poll() {
 function currentRoute() {
   const h = decodeURIComponent(location.hash.replace(/^#\/?/, ""));
   const [page, ...rest] = h.split("/");
-  return { page: page || "overview", arg: rest.join("/") };
+  return { page: page || "map", arg: rest.join("/") };
 }
+
+// which item of the menu a screen belongs to; the rest is the workshop
+const NAV_OF = { map: "map", cam: "map", travel: "map", deck: "deck", trophies: "trophies", settings: "settings" };
 
 async function render() {
   const { page, arg } = currentRoute();
-  document.querySelectorAll("nav a[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === (page === "overview" ? "" : page === "camera" ? "" : page === "epoch" ? "epochs" : page)));
+  document.querySelectorAll("nav a[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === (NAV_OF[page] || "workshop")));
   try {
     await loadOverview();
-    if (!OV.guide_done && !OV.cameras.length && page === "overview") { location.hash = "#/guide"; return; }
-    const pages = { overview: pOverview, stages: pStages, camera: pCamera, block: pBlock, quarantine: pQuarantine, findings: pFindings, epochs: (a) => (a ? pTimeline(a) : pEpochs()), epoch: pEpoch, learn: pLearn, convert: pConvert, monthly: pMonthly, guide: pGuide, settings: pSettings };
-    await (pages[page] || pOverview)(arg);
+    const pages = { overview: pOverview, stages: pStages, camera: pCamera, block: pBlock, quarantine: pQuarantine, findings: pFindings, epochs: (a) => (a ? pTimeline(a) : pEpochs()), epoch: pEpoch, learn: pLearn, convert: pConvert, monthly: pMonthly, settings: pSettings, map: pMap, cam: pCam, deck: pDeck, travel: pTravel, ai: pBench, trophies: pTrophies, workshop: pWorkshop };
+    await (pages[page] || pMap)(arg);
     if (page === "overview" && OV.cameras.length) m6OverviewNote();
-    gdAfterRender();
   } catch (e) {
     view.innerHTML = `<div class="hint bad">❌ ${esc(e.message)}</div>`;
   }
@@ -401,7 +405,7 @@ const STAGE_LIST = [
   ["profile", "🧩", "Профиль эпохи", "Шумовая маска (листва, блики), яркость день/ночь, типичная длительность клипа. Только эпохи с ролью.", "минуты на эпоху", "M2", true],
   ["motion", "🏃", "Движение", "По каждому клипу: доля изменений вне шумовой маски, пятно движения, вспышки ИК, карта движения. Сначала плотные часы.", "≈ 1–2 с на клип", "M2", true],
   ["detect", "🎯", "Люди и звери (YOLO)", "YOLOv8s на 3–5 самых подвижных кадрах клипов с движением вне маски; объект считается, если его рамка движется и лежит в правдоподобной зоне. Результат — в «Находках», для курятника и пустой детской — в политике блоков.", "≈ 2–4 с на клип", "M3", true],
-  ["escalate", "🤖", "ИИ для спорного", "Спорные клипы детектора: сетка 3×3 кадров в Ollama на этом ПК, затем нерешённое и возможных хищников — в облако (Gemini) по жёсткому бюджету. Детская и комнаты без разрешения в облако не уходят.", "≈ 1–3 мин на 9 клипов (Ollama) · потолок 10 €", "M4", true],
+  ["escalate", "🤖", "ИИ для спорного", "Спорные клипы детектора: сетка 3×3 кадров в Ollama на этом ПК, затем нерешённое и возможных хищников — в облако (Gemini) по жёсткому бюджету. Кадр, где может быть человек, с ПК не уходит.", "≈ 1–3 мин на 9 клипов (Ollama) · потолок 10 €", "M4", true],
   ["blocks", "🗂️", "Блоки", "Мусорные клипы склеены в блоки по времени, от самых тяжёлых.", "секунды", "M2", true],
   ["review", "👀", "Просмотр и одобрение", "Вы решаете по блокам: удалить / кроме отмеченных / не удалять. Экран блока открывается из списков на «Обзоре» и странице камеры.", "—", "M2", true],
   ["apply", "🗑️", "Карантин", "Перенос одобренного в карантин на шаре, возврат одной кнопкой. По умолчанию «сухой прогон».", "минуты", "M2", true],
@@ -427,7 +431,6 @@ async function pStages() {
     <div class="card" id="idxbox"></div>
     <h3>▶️ Запуск этапа «Эпохи»</h3>
     <div class="card" id="epbox"></div>
-    <div data-readiness></div>
     <h3>▶️ Анализ эпох с ролью: профиль → движение → люди и звери → блоки</h3>
     <div class="card" id="m2box">Загрузка…</div>
     <h3>▶️ Этап 6: 🤖 ИИ для спорного (Ollama → облако по бюджету)</h3>
@@ -467,7 +470,6 @@ async function renderStagesLive(first) {
   }
 }
 
-// ---- guide page: see guide.js (pGuide, coach, spotlight)
 
 // ---- settings page
 async function pSettings() {
@@ -487,7 +489,7 @@ async function pSettings() {
       <label class="row"><span>🎯 Модель YOLO (ONNX)</span><input type="text" id="s-detect" value="${esc(s.detect_model)}" placeholder="models/yolov8s.onnx"><small>Файл весов YOLOv8s в формате ONNX; в git он не входит (лицензия AGPL). Экспорт: <span class="mono">yolo export model=yolov8s.pt format=onnx imgsz=640</span>, положите в папку <span class="mono">models/</span>.</small></label>
       <label class="row"><span>🧪 Режим переноса в карантин</span><select id="s-mode"><option value="dry" ${s.cleanup_mode !== "live" ? "selected" : ""}>сухой прогон: на шаре ничего не создаётся и не двигается (по умолчанию)</option><option value="live" ${s.cleanup_mode === "live" ? "selected" : ""}>боевой: одобренное переносится в карантин на шаре</option></select><small>Боевой режим включайте, когда убедились на сухих прогонах, что список файлов верный. Возврат из карантина — на экране «Карантин».</small></label>
       <label class="row"><span><input type="checkbox" id="s-autopurge" ${s.auto_purge ? "checked" : ""}> 🔥 Удалять пакеты автоматически по истечении срока карантина (только боевой режим)</span><small>Выключено по умолчанию: тогда окончательное удаление — только вручную, с вводом слова.</small></label>
-      <div class="toolbar"><button class="primary" data-act="savesettings">💾 Сохранить</button>${gdFlowBtns({ save: "settings" })}<span id="saveres" class="muted"></span></div>
+      <div class="toolbar"><button class="primary" data-act="savesettings">💾 Сохранить</button><span id="saveres" class="muted"></span></div>
     </div>
     <h3>🎞️ Конвертер H.265</h3>
     <div class="card" style="max-width:720px" id="cvset">Загрузка…</div>
@@ -616,7 +618,7 @@ async function pTimeline(name) {
     <p><a href="#/epochs">← Эпохи</a> · <a href="#/camera/${encodeURIComponent(c.name)}">📷 объёмы камеры</a></p>
     <h2>📍 ${esc(c.name)}: эпохи</h2>
     <p class="sub">${c.first_day ? `${fday(c.first_day)} – ${fday(c.last_day)}` : "нет записей"} · кадров: ${int(c.frames_ok)} из ${int(c.days_total)} дней${c.frames_failed ? ` (без кадра: ${int(c.frames_failed)})` : ""}</p>
-    <div class="toolbar gd-flow">${gdFlowBtns({ step: "bounds", key: "b:" + c.name, primary: true, label: "➡️ Дальше: следующая камера", skipLabel: "⏭ Пропустить камеру" })}<span class="muted gd-hint" data-gdhint data-step="bounds" data-key="b:${esc(c.name)}"></span></div>
+    <div class="toolbar gd-flow"><span class="muted gd-hint" data-gdhint data-step="bounds" data-key="b:${esc(c.name)}"></span></div>
     ${noFrames ? `<div class="hint warn">🖼️ Кадров этой камеры ещё нет. Запустите этап «Эпохи» на экране <a href="#/stages">🧭 Этапы</a>.</div>` : ""}
     <div class="hint">💡 <b>Что делать.</b> Идите по ленте сверху вниз. У каждой <b>границы</b> посмотрите два кадра («до» и «после»): если это действительно другое место или ракурс — <b>✅ подтвердите</b>; если граница ложная (в кадре просто люди, туман, смена освещения) — <b>🔗 уберите</b>; если дата неточна — <b>↔️ сдвиньте</b>. Потом откройте эпоху, <b>назовите её и выберите роль</b>. Границу, которой нет в ленте, можно добавить ниже. Ничего на шаре не меняется.</div>
     <div class="kpis">
@@ -648,14 +650,14 @@ async function pTimeline(name) {
     <div class="toolbar"><label>➕ Добавить границу с даты: <input type="date" id="addday" min="${isoOf(c.first_day + 1)}" max="${isoOf(c.last_day)}"></label><button data-act="addsplit" data-cam="${esc(c.name)}">Добавить</button></div>
     <h3>🎞️ Лента эпох</h3>
     <div class="ribbon">${eps.map((e, i) => `${i ? boundaryPanel(e, eps[i - 1], c) : ""}${epochCard(e, c)}`).join("") || '<p class="muted">Эпох нет: после этапа «Эпохи» здесь появятся предложенные границы.</p>'}</div>
-    <div class="savebar gd-flow">${gdFlowBtns({ step: "bounds", key: "b:" + c.name, primary: true, label: "➡️ Дальше: следующая камера", skipLabel: "⏭ Пропустить камеру" })}<span class="muted gd-hint" data-gdhint data-step="bounds" data-key="b:${esc(c.name)}"></span></div>`;
+    <div class="savebar gd-flow"><span class="muted gd-hint" data-gdhint data-step="bounds" data-key="b:${esc(c.name)}"></span></div>`;
 }
 
 function epochCard(e, cam) {
   const rc = ROLE_COLOR[e.role] || ROLE_COLOR[""];
   return `<div class="epoch" style="--rc:${rc}">
     <div class="ehead"><span class="num">${e.idx + 1}</span> <a href="#/epoch/${e.id}"><b>${esc(epName(e))}</b></a> ${roleBadge(e.role)}
-      ${e.role === "nursery" || e.no_cloud ? '<span class="badge warn" title="Кадры этой эпохи не уходят в облачный ИИ">🔒 без облака</span>' : ""}
+      ${e.no_cloud ? '<span class="badge warn" title="Кадры этой эпохи не уходят в облачный ИИ">🔒 без облака</span>' : ""}
       ${e.zones.length ? `<span class="badge" title="Нарисованные зоны">🗺️ зон: ${e.zones.length}</span>` : ""}</div>
     <div class="enums">
       <span>📅 ${fday(e.start)} – ${fday(e.end)} <b>(${fdays(e.span_days)})</b></span>
@@ -684,7 +686,7 @@ async function pEpoch(arg) {
     <p><a href="#/epochs/${encodeURIComponent(cam.name)}">← ${esc(cam.name)}: лента эпох</a>${d.prev ? ` · <a href="#/epoch/${d.prev.id}">⬅️ предыдущая</a>` : ""}${d.next ? ` · <a href="#/epoch/${d.next.id}">следующая ➡️</a>` : ""}</p>
     <h2>✏️ ${esc(epName(e))} <small class="muted">эпоха ${e.idx + 1} из ${d.count}</small></h2>
     <p class="sub">${esc(cam.name)} · ${fday(e.start)} – ${fday(e.end)}</p>
-    <div class="hint">💡 <b>Что делать.</b> 1) Проверьте по кадрам ниже, что это одна и та же сцена. 2) Дайте название и выберите роль — от роли зависит методика чистки (<a href="#/guide">гид</a>, docs/methods.md). 3) Для сада, двора, курятника нарисуйте зоны: <b>зелёные</b> — где реально ходят люди и звери (дорожка, земля), <b>оранжевые</b> — где бывает только шум (листва, небо, окно). 4) Нажмите «Сохранить».</div>
+    <div class="hint">💡 <b>Что делать.</b> 1) Проверьте по кадрам ниже, что это одна и та же сцена. 2) Дайте название и выберите роль — от роли зависит методика чистки (docs/methods.md). 3) Для сада, двора, курятника нарисуйте зоны: <b>зелёные</b> — где реально ходят люди и звери (дорожка, земля), <b>оранжевые</b> — где бывает только шум (листва, небо, окно). 4) Нажмите «Сохранить».</div>
     <div class="kpis">
       ${kpi(fdays(e.span_days), "⏱️ длительность", `${fday(e.start)} – ${fday(e.end)}`)}
       ${kpi(int(e.clips), "🎞️ клипов", `дней с записью: ${int(e.active_days)}`)}
@@ -697,7 +699,6 @@ async function pEpoch(arg) {
         <label class="row"><span>🏷️ Название эпохи</span><input type="text" id="e-name" maxlength="80" value="${esc(e.name)}" placeholder="например: двор у ворот, ракурс B"><small>Только для вас; попадает в профиль <span class="mono">profiles/${esc(cam.name)}.toml</span>. Не используйте имена людей, если репозиторием делитесь.</small></label>
         <label class="row"><span>🎭 Роль</span><select id="e-role"><option value="">— не выбрана —</option>${ROLES.map((r) => `<option value="${r.id}" ${e.role === r.id ? "selected" : ""}>${r.emoji} ${r.label}</option>`).join("")}</select><small id="e-roletext"></small></label>
         <label class="row"><span><input type="checkbox" id="e-nocloud" ${e.no_cloud ? "checked" : ""}> 🔒 Не отправлять кадры этой эпохи в облачный ИИ</span><small id="e-cloudtext"></small></label>
-        <label class="row" id="e-cloudokrow"><span><input type="checkbox" id="e-cloudok" ${e.cloud_ok ? "checked" : ""}> ☁️ Разрешить облачный ИИ для этой комнаты / улицы</span><small>Кадры комнат и улицы по умолчанию остаются на ПК (там бывают люди). Отметьте, только если вы согласны отправлять маленькие кадры спорных клипов в облако.</small></label>
         <label class="row"><span>📝 Заметка</span><input type="text" id="e-note" maxlength="500" value="${esc(e.note)}" placeholder="что здесь караулили, что важно помнить"></label>
       </div>
       <div class="card">
@@ -727,7 +728,7 @@ async function pEpoch(arg) {
     <div class="card" id="shiftbox"><p class="muted">Кадры вокруг начала. Под каждым — сходство с предыдущим днём: резкий провал показывает, где сцена действительно сменилась. Нажмите на кадр, чтобы эпоха начиналась с этого дня.</p>
       <div class="toolbar"><label>Показать около даты: <input type="date" id="shiftday" value="${isoOf(e.start)}" min="${isoOf(cam.first_day + 1)}" max="${isoOf(cam.last_day)}"></label><button data-act="shiftshow">Показать</button><span class="muted" id="shiftmsg"></span></div>
       <div class="thumbs big" id="shiftframes"></div></div>`}
-    <div class="savebar">${gdFlowBtns({ save: "epoch", primary: true })}<button data-act="esave" title="Сохранить и остаться на этой эпохе">💾 Сохранить</button>
+    <div class="savebar"><button data-act="esave" title="Сохранить и остаться на этой эпохе">💾 Сохранить</button>
       ${e.confirmed || e.origin === "first" ? "" : '<button data-act="esaveconfirm">💾 Сохранить и подтвердить границу</button>'}
       <span id="esaveres" class="muted"></span><span class="muted gd-hint" data-gdhint></span></div>`;
   wireEpochForm();
@@ -739,14 +740,8 @@ function wireEpochForm() {
   const upd = () => {
     const r = roleOf($("#e-role").value), nc = $("#e-nocloud");
     $("#e-roletext").textContent = r.text || "Роль определяет методику чистки (docs/methods.md).";
-    const nursery = $("#e-role").value === "nursery";
-    if (nursery) nc.checked = true;
-    nc.disabled = nursery;
-    const needsOk = ["room", "street", "test", "blocked"].includes($("#e-role").value);
-    $("#e-cloudokrow").style.display = needsOk && !nc.checked ? "" : "none";
-    $("#e-cloudtext").textContent = nursery ? "Для роли «детская» облачный ИИ выключен всегда (проверка в коде при отправке)." : nc.checked ? "Кадры этой эпохи останутся на этом ПК (локальный ИИ Ollama, если нужен)." : needsOk && !$("#e-cloudok").checked ? "Комнаты и улица: в облако только с отдельного разрешения ниже; без него — только Ollama." : "Спорные кадры могут уйти в облачный ИИ (Настройки → ИИ) в пределах бюджета.";
+    $("#e-cloudtext").textContent = nc.checked ? "Ни один кадр этой эпохи не покинет ПК." : "Уходят только кадры, где детектор на этом ПК не увидел человека.";
   };
-  $("#e-cloudok").addEventListener("change", () => { upd(); EP.dirty = true; });
   $("#e-role").addEventListener("change", () => { upd(); EP.dirty = true; });
   $("#e-nocloud").addEventListener("change", () => { upd(); EP.dirty = true; });
   ["e-name", "e-note"].forEach((id) => $("#" + id).addEventListener("input", () => (EP.dirty = true)));
@@ -804,12 +799,11 @@ async function saveEpoch(confirmToo) {
   const e = EP.e, ro = $("#e-role").value;
   const res = $("#esaveres");
   try {
-    await api("/api/epoch/" + EP.id, { name: $("#e-name").value, role: ro, note: $("#e-note").value, no_cloud: $("#e-nocloud").checked, cloud_ok: $("#e-cloudok").checked, zones: EP.zones });
+    await api("/api/epoch/" + EP.id, { name: $("#e-name").value, role: ro, note: $("#e-note").value, no_cloud: $("#e-nocloud").checked, zones: EP.zones });
     if (confirmToo) await api(`/api/epoch/${EP.id}/confirm`, {});
     EP.dirty = false;
     res.textContent = "✅ сохранено, профиль записан в profiles/";
     if (confirmToo) await render();
-    gdRefresh();
     return true;
   } catch (err) { res.textContent = "❌ " + err.message; return false; }
 }
@@ -959,13 +953,12 @@ document.addEventListener("click", async (e) => {
       case "stop": await api("/api/index/stop", {}); await poll(); break;
       case "selall": document.querySelectorAll("[data-cam]").forEach((c) => (c.checked = true)); idxSel = new Set([...document.querySelectorAll("[data-cam]")].map((c) => c.dataset.cam)); $("#selcount").textContent = idxSel.size; break;
       case "selnone": document.querySelectorAll("[data-cam]").forEach((c) => (c.checked = false)); idxSel = new Set(); $("#selcount").textContent = 0; break;
-      case "guidedone": await api("/api/guide-done", {}); location.hash = "#/"; break;
       case "checkroot": {
         const r = await api("/api/check-root?path=" + encodeURIComponent($("#s-root").value));
         $("#rootres").innerHTML = r.ok ? `✅ доступно, камер: ${r.cameras.length} (${r.cameras.slice(0, 6).map(esc).join(", ")}${r.cameras.length > 6 ? "…" : ""})` : `❌ ${esc(r.error)}`;
         break;
       }
-      case "savesettings": await saveSettings(); gdRefresh(); break;
+      case "savesettings": await saveSettings(); break;
     }
   } catch (err) { alert(err.message); }
 });

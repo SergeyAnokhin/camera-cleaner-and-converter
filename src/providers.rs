@@ -1,12 +1,11 @@
 //! AI back-ends behind one interface: a picture (JPEG) and a question in, the model's text and
-//! its token counts out. Ollama runs on this PC; Gemini is a cloud model paid per token.
-//! Further cloud back-ends (OpenRouter, Mistral, DeepSeek) implement the same trait.
+//! its token counts out. Ollama runs on this PC; Gemini and OpenRouter are clouds paid per token.
 //!
 //! Keys are read from an environment variable or a file outside git and are never written to
 //! `camclean.toml`, returned to the web page or put into an error message.
 
 use crate::ai;
-use crate::config::{Config, Gemini as GCfg, Ollama as OCfg};
+use crate::config::{Config, Gemini as GCfg, Ollama as OCfg, OpenRouter as RCfg};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -27,6 +26,11 @@ pub trait Provider: Send + Sync {
     /// `escalate::ask_checked`, which re-checks every clip's epoch first.
     fn is_cloud(&self) -> bool;
     fn ask(&self, jpeg: &[u8], prompt: &str) -> Result<Reply, String>;
+    /// Several named pictures and one question; the answer follows `schema` (standard JSON Schema).
+    /// Used by the packs (`packs.rs`), which let only checked pictures through.
+    fn ask_pack(&self, _images: &[(String, Vec<u8>)], _prompt: &str, _schema: &Value) -> Result<Reply, String> {
+        Err("этот исполнитель не умеет отвечать на пакеты".into())
+    }
 }
 
 pub fn agent(timeout: Duration) -> ureq::Agent {
@@ -215,40 +219,45 @@ pub struct Gemini {
     full: Config,
 }
 
-/// Where the key would come from, and whether it is there. Never the key itself.
-pub fn gemini_key_source(g: &GCfg) -> (bool, String) {
-    if !g.key_env.is_empty() && std::env::var(&g.key_env).map(|v| !v.trim().is_empty()).unwrap_or(false) {
-        return (true, format!("переменная окружения {}", g.key_env));
-    }
-    if !g.key_file.is_empty() {
-        let ok = std::fs::read_to_string(&g.key_file).map(|v| !v.trim().is_empty()).unwrap_or(false);
-        return (ok, format!("файл {}", g.key_file));
-    }
-    (false, format!("переменная окружения {} не задана", if g.key_env.is_empty() { "GEMINI_API_KEY" } else { &g.key_env }))
+/// The value of the first of these variables that is set: (name, value).
+fn env_key(names: [&str; 2]) -> Option<(String, String)> {
+    names.iter().filter(|n| !n.is_empty()).find_map(|n| std::env::var(n).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).map(|v| (n.to_string(), v)))
 }
 
-fn gemini_key(g: &GCfg) -> Option<String> {
-    if !g.key_env.is_empty() {
-        if let Ok(v) = std::env::var(&g.key_env) {
-            if !v.trim().is_empty() {
-                return Some(v.trim().to_string());
-            }
-        }
+fn file_key(file: &str) -> Option<String> {
+    if file.is_empty() {
+        return None;
     }
-    if !g.key_file.is_empty() {
-        if let Ok(v) = std::fs::read_to_string(&g.key_file) {
-            let v = v.lines().next().unwrap_or("").trim().to_string();
-            if !v.is_empty() {
-                return Some(v);
-            }
-        }
+    std::fs::read_to_string(file).ok().map(|v| v.lines().next().unwrap_or("").trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// Where a key would come from, and whether it is there. Never the key itself.
+fn key_source(env: &str, general: &str, file: &str) -> (bool, String) {
+    // An empty variable name means "only the file" (tests, a key on another disk).
+    if let Some((n, _)) = env_key([env, if env.is_empty() { "" } else { general }]) {
+        return (true, format!("переменная окружения {n}"));
     }
-    None
+    if !file.is_empty() {
+        return (file_key(file).is_some(), format!("файл {file}"));
+    }
+    (false, format!("переменная окружения {} не задана", if env.is_empty() { general } else { env }))
+}
+
+fn key_value(env: &str, general: &str, file: &str) -> Option<String> {
+    env_key([env, if env.is_empty() { "" } else { general }]).map(|k| k.1).or_else(|| file_key(file))
+}
+
+pub fn gemini_key_source(g: &GCfg) -> (bool, String) {
+    key_source(&g.key_env, "GEMINI_API_KEY", &g.key_file)
+}
+
+pub fn openrouter_key_source(g: &RCfg) -> (bool, String) {
+    key_source(&g.key_env, "OPENROUTER_API_KEY", &g.key_file)
 }
 
 impl Gemini {
     pub fn connect(cfg: &Config) -> Result<Gemini, String> {
-        let key = gemini_key(&cfg.ai.gemini).ok_or_else(|| {
+        let key = key_value(&cfg.ai.gemini.key_env, "GEMINI_API_KEY", &cfg.ai.gemini.key_file).ok_or_else(|| {
             format!("Нет ключа Gemini: задайте переменную окружения {} или файл ключа (вне git) в Настройках", cfg.ai.gemini.key_env)
         })?;
         Ok(Gemini { cfg: cfg.ai.gemini.clone(), key, full: cfg.clone() })
@@ -275,7 +284,7 @@ impl Gemini {
 fn generate_body(jpeg: &[u8], prompt: &str) -> Value {
     json!({
         "contents": [{ "role": "user", "parts": [{ "text": prompt }, { "inline_data": { "mime_type": "image/jpeg", "data": b64(jpeg) } }] }],
-        "generationConfig": { "temperature": 0, "responseMimeType": "application/json", "responseSchema": ai::schema_gemini(), "maxOutputTokens": 2048 },
+        "generationConfig": { "temperature": 0, "responseMimeType": "application/json", "responseSchema": ai::schema_gemini(), "maxOutputTokens": 4096 },
     })
 }
 
@@ -328,6 +337,154 @@ impl Provider for Gemini {
         let url = format!("{}/v1beta/models/{}:generateContent", self.base(), self.cfg.model);
         let v = post_json(&agent(Duration::from_secs(self.cfg.timeout_secs.max(20))), &url, &[("x-goog-api-key", &self.key)], &generate_body(jpeg, prompt)).map_err(|e| self.scrub(e))?;
         Ok(self.read_reply(&v, t0.elapsed().as_millis() as i64, 1.0))
+    }
+    fn ask_pack(&self, images: &[(String, Vec<u8>)], prompt: &str, schema: &Value) -> Result<Reply, String> {
+        let t0 = Instant::now();
+        let mut parts = vec![json!({ "text": prompt })];
+        for (name, jpeg) in images {
+            parts.push(json!({ "text": format!("Picture \"{name}\":") }));
+            parts.push(json!({ "inline_data": { "mime_type": "image/jpeg", "data": b64(jpeg) } }));
+        }
+        let body = json!({
+            "contents": [{ "role": "user", "parts": parts }],
+            "generationConfig": { "temperature": 0, "responseMimeType": "application/json", "responseSchema": to_openapi(schema), "maxOutputTokens": 16384 },
+        });
+        let url = format!("{}/v1beta/models/{}:generateContent", self.base(), self.cfg.model);
+        let v = post_json(&agent(Duration::from_secs(self.cfg.timeout_secs.max(240))), &url, &[("x-goog-api-key", &self.key)], &body).map_err(|e| self.scrub(e))?;
+        Ok(self.read_reply(&v, t0.elapsed().as_millis() as i64, 1.0))
+    }
+}
+
+/// Standard JSON Schema -> the OpenAPI subset of Gemini's `responseSchema`: type names in capitals,
+/// keywords it does not know dropped.
+pub fn to_openapi(s: &Value) -> Value {
+    match s {
+        Value::Object(o) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in o {
+                match k.as_str() {
+                    "additionalProperties" | "$schema" => {}
+                    "type" => {
+                        out.insert(k.clone(), v.as_str().map(|t| json!(t.to_uppercase())).unwrap_or(v.clone()));
+                    }
+                    "properties" => {
+                        let props = v.as_object().map(|p| p.iter().map(|(n, x)| (n.clone(), to_openapi(x))).collect::<serde_json::Map<_, _>>()).unwrap_or_default();
+                        out.insert(k.clone(), Value::Object(props));
+                    }
+                    "items" => {
+                        out.insert(k.clone(), to_openapi(v));
+                    }
+                    _ => {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            Value::Object(out)
+        }
+        _ => s.clone(),
+    }
+}
+
+// ---------------------------------------------------------------- OpenRouter
+
+pub struct OpenRouter {
+    pub cfg: RCfg,
+    key: String,
+    eur_per_usd: f64,
+}
+
+impl OpenRouter {
+    pub fn connect(cfg: &Config) -> Result<OpenRouter, String> {
+        let o = &cfg.ai.openrouter;
+        let key = key_value(&o.key_env, "OPENROUTER_API_KEY", &o.key_file).ok_or_else(|| format!("Нет ключа OpenRouter: задайте переменную окружения {}", o.key_env))?;
+        Ok(OpenRouter { cfg: o.clone(), key, eur_per_usd: cfg.ai.gemini.eur_per_usd })
+    }
+
+    fn base(&self) -> String {
+        self.cfg.url.trim_end_matches('/').to_string()
+    }
+
+    fn scrub(&self, e: String) -> String {
+        if self.key.is_empty() {
+            e
+        } else {
+            e.replace(&self.key, "***")
+        }
+    }
+
+    /// Checks the key and that the model exists and sees pictures. Free, sends no picture.
+    pub fn check(&self) -> Result<String, String> {
+        let auth = format!("Bearer {}", self.key);
+        let a = agent(Duration::from_secs(30));
+        get_json(&a, &format!("{}/key", self.base()), &[("Authorization", &auth)]).map_err(|e| self.scrub(e))?;
+        let v = get_json(&a, &format!("{}/models", self.base()), &[("Authorization", &auth)]).map_err(|e| self.scrub(e))?;
+        let list = v.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
+        let Some(m) = list.iter().find(|m| m["id"] == self.cfg.model.as_str()) else { return Err(format!("ключ принят, но модели «{}» на OpenRouter нет", self.cfg.model)) };
+        let sees = m.pointer("/architecture/input_modalities").and_then(Value::as_array).is_some_and(|l| l.iter().any(|x| x == "image"));
+        if !sees {
+            return Err(format!("модель «{}» не принимает картинки", self.cfg.model));
+        }
+        Ok(format!("ключ принят, модель «{}» видит картинки", self.cfg.model))
+    }
+
+    fn chat(&self, images: &[(String, Vec<u8>)], prompt: &str, schema: &Value) -> Result<Reply, String> {
+        let t0 = Instant::now();
+        let mut content = vec![json!({ "type": "text", "text": prompt })];
+        for (name, jpeg) in images {
+            if !name.is_empty() {
+                content.push(json!({ "type": "text", "text": format!("Picture \"{name}\":") }));
+            }
+            content.push(json!({ "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{}", b64(jpeg)) } }));
+        }
+        let mut body = json!({
+            "model": self.cfg.model, "temperature": 0, "max_tokens": 16384, "usage": { "include": true },
+            "messages": [{ "role": "user", "content": content }],
+            // Reasoning made cheap models four times dearer and slower without finding more (docs/methods.md).
+            "reasoning": { "enabled": false },
+            "response_format": { "type": "json_schema", "json_schema": { "name": "answer", "strict": true, "schema": schema } },
+        });
+        let auth = format!("Bearer {}", self.key);
+        let a = agent(Duration::from_secs(self.cfg.timeout_secs.max(60)));
+        let url = format!("{}/chat/completions", self.base());
+        let hdr = [("Authorization", auth.as_str())];
+        // Not every model behind OpenRouter lets its reasoning be switched off or takes a schema: what it
+        // may dislike is left out one by one (a refused request costs nothing; the prompt itself
+        // describes the answer).
+        let refused = |r: &Result<Value, String>| r.as_ref().is_err_and(|e| ["HTTP 400", "HTTP 404", "HTTP 422"].iter().any(|c| e.starts_with(c)));
+        let mut r = post_json(&a, &url, &hdr, &body);
+        for extra in ["reasoning", "response_format"] {
+            if !refused(&r) {
+                break;
+            }
+            body.as_object_mut().map(|o| o.remove(extra));
+            r = post_json(&a, &url, &hdr, &body);
+        }
+        let v = r.map_err(|e| self.scrub(e))?;
+        if let Some(e) = v.pointer("/error/message").and_then(Value::as_str) {
+            return Err(self.scrub(format!("OpenRouter: {}", short(e))));
+        }
+        let (tin, tout) = (v.pointer("/usage/prompt_tokens").and_then(Value::as_i64).unwrap_or(0), v.pointer("/usage/completion_tokens").and_then(Value::as_i64).unwrap_or(0));
+        let usd = v.pointer("/usage/cost").and_then(Value::as_f64).unwrap_or((tin as f64 * self.cfg.usd_in_per_m + tout as f64 * self.cfg.usd_out_per_m) / 1e6);
+        let text = v.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or("").to_string();
+        Ok(Reply { text, tokens_in: tin, tokens_out: tout, cost_eur: usd * self.eur_per_usd, ms: t0.elapsed().as_millis() as i64 })
+    }
+}
+
+impl Provider for OpenRouter {
+    fn id(&self) -> &'static str {
+        "openrouter"
+    }
+    fn model(&self) -> &str {
+        &self.cfg.model
+    }
+    fn is_cloud(&self) -> bool {
+        true
+    }
+    fn ask(&self, jpeg: &[u8], prompt: &str) -> Result<Reply, String> {
+        self.chat(&[(String::new(), jpeg.to_vec())], prompt, &ai::schema())
+    }
+    fn ask_pack(&self, images: &[(String, Vec<u8>)], prompt: &str, schema: &Value) -> Result<Reply, String> {
+        self.chat(images, prompt, schema)
     }
 }
 
@@ -572,11 +729,49 @@ mod tests {
         let g = Gemini { cfg: cfg.ai.gemini.clone(), key: "secret-key".into(), full: cfg.clone() };
         let r = g.ask(b"\xff\xd8jpeg", "q").unwrap();
         assert_eq!((r.tokens_in, r.tokens_out), (1000, 150));
-        let want = (1000.0 * 0.10 + 150.0 * 0.40) / 1e6 * 0.95;
+        let want = (1000.0 * 0.25 + 150.0 * 1.50) / 1e6 * 0.95;
         assert!((r.cost_eur - want).abs() < 1e-12);
         assert_eq!(ai::parse_answer(&r.text, 1)[0].cls, "predator");
         let sent = m.last.lock().unwrap().clone();
         assert!(sent.contains("x-goog-api-key: secret-key") && sent.contains("inline_data"), "the key goes in a header, the picture inline");
+    }
+
+    #[test]
+    fn a_pack_question_carries_named_pictures_and_a_schema_each_server_understands() {
+        let schema = json!({ "type": "object", "additionalProperties": false, "properties": { "type": { "type": "string" }, "list": { "type": "array", "items": { "type": "number" } } }, "required": ["type"] });
+        assert_eq!(to_openapi(&schema), json!({ "type": "OBJECT", "properties": { "type": { "type": "STRING" }, "list": { "type": "ARRAY", "items": { "type": "NUMBER" } } }, "required": ["type"] }), "a property called `type` is not a type");
+        let pics = vec![("e01".to_string(), b"\xff\xd8one".to_vec()), ("e02".to_string(), b"\xff\xd8two".to_vec())];
+        let m = mock::serve(200, r#"{"candidates":[{"content":{"parts":[{"text":"{}"}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}"#);
+        let mut cfg = Config::default();
+        cfg.ai.gemini.url = m.url.clone();
+        Gemini { cfg: cfg.ai.gemini.clone(), key: "k".into(), full: cfg.clone() }.ask_pack(&pics, "q", &schema).unwrap();
+        let sent = m.last.lock().unwrap().clone();
+        assert!(sent.contains("e02") && sent.matches("inline_data").count() == 2 && sent.contains("OBJECT"), "{sent}");
+    }
+
+    #[test]
+    fn openrouter_leaves_out_what_a_model_refuses_and_takes_the_servers_own_price() {
+        let m = mock::serve_with(|req| {
+            if req.contains("response_format") {
+                (400, r#"{"error":{"message":"response_format is not supported"}}"#.into())
+            } else {
+                (200, r#"{"choices":[{"message":{"content":"{\"cells\":[]}"}}],"usage":{"prompt_tokens":1000,"completion_tokens":50,"cost":0.002}}"#.into())
+            }
+        });
+        let o = OpenRouter { cfg: RCfg { url: m.url.clone(), ..RCfg::default() }, key: "secret-key".into(), eur_per_usd: 0.9 };
+        let r = o.ask_pack(&[("a".into(), b"x".to_vec())], "q", &json!({ "type": "object" })).unwrap();
+        assert_eq!((r.tokens_in, r.tokens_out), (1000, 50));
+        assert!((r.cost_eur - 0.0018).abs() < 1e-12);
+        assert_eq!(m.hits.load(std::sync::atomic::Ordering::SeqCst), 3, "first without the switch for reasoning, then without the schema");
+        assert!(m.last.lock().unwrap().contains("Bearer secret-key"));
+        // A model that must reason keeps the schema.
+        let m = mock::serve_with(|req| if req.contains("\"reasoning\"") { (400, r#"{"error":{"message":"Reasoning is mandatory"}}"#.into()) } else { (200, r#"{"choices":[{"message":{"content":"{}"}}]}"#.into()) });
+        OpenRouter { cfg: RCfg { url: m.url.clone(), ..RCfg::default() }, key: "k".into(), eur_per_usd: 0.9 }.ask_pack(&[], "q", &json!({ "type": "object" })).unwrap();
+        assert!(m.last.lock().unwrap().contains("response_format"));
+        let bad = mock::serve(401, r#"{"error":{"message":"secret-key is wrong"}}"#);
+        let e = OpenRouter { cfg: RCfg { url: bad.url.clone(), ..RCfg::default() }, key: "secret-key".into(), eur_per_usd: 0.9 }.ask(b"x", "q").unwrap_err();
+        assert!(e.contains("401") && !e.contains("secret-key"), "{e}");
+        assert_eq!(bad.hits.load(std::sync::atomic::Ordering::SeqCst), 1, "a wrong key is not asked twice");
     }
 
     #[test]
@@ -635,7 +830,7 @@ mod tests {
         assert_eq!(st.answers[0].key.as_deref(), Some("r7"));
         let r = st.answers[0].result.as_ref().unwrap();
         assert_eq!((r.tokens_in, r.tokens_out), (2000, 200));
-        let want = (2000.0 * 0.10 + 200.0 * 0.40) / 1e6 * 0.95 * 0.5;
+        let want = (2000.0 * 0.25 + 200.0 * 1.50) / 1e6 * 0.95 * 0.5;
         assert!((r.cost_eur - want).abs() < 1e-12, "half price");
         assert_eq!(st.answers[1].result.as_ref().unwrap_err(), "bad picture");
         // a name that is not a batch name never reaches the network
@@ -658,7 +853,7 @@ mod tests {
             .unwrap();
         assert_eq!(name, "batches/abc-123");
         let sent = m.last.lock().unwrap().clone();
-        assert!(sent.starts_with("POST /v1beta/models/gemini-2.5-flash-lite:batchGenerateContent"), "{}", &sent[..80.min(sent.len())]);
+        assert!(sent.starts_with("POST /v1beta/models/gemini-3.1-flash-lite:batchGenerateContent"), "{}", &sent[..80.min(sent.len())]);
         let body: Value = serde_json::from_str(sent.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         let reqs = body.pointer("/batch/input_config/requests/requests").and_then(Value::as_array).unwrap();
         assert_eq!(reqs.len(), 2);

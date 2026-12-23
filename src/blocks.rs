@@ -49,11 +49,13 @@ pub struct BlockParams {
     pub coop_days: i64,
     /// Empty-room check of the nursery: the detector looks at one quiet clip per this many seconds.
     pub empty_step: i64,
+    /// Swaying branches and shadows larger than this share of the frame are not called wind.
+    pub wind_max: f32,
 }
 
 impl Default for BlockParams {
     fn default() -> Self {
-        Self { static_day: 0.003, static_night: 0.005, calm_day: 0.008, calm_night: 0.012, split_gap: 2 * 3600, max_span: 72 * 3600, min_bytes: 64 << 20, timelapse: 600, coop_days: 7, empty_step: 600 }
+        Self { static_day: 0.003, static_night: 0.005, calm_day: 0.008, calm_night: 0.012, split_gap: 2 * 3600, max_span: 72 * 3600, min_bytes: 64 << 20, timelapse: 600, coop_days: 7, empty_step: 600, wind_max: 0.35 }
     }
 }
 
@@ -105,7 +107,7 @@ struct MClip {
     m_out_max: f32,
     /// Blob used by the calm policy: inside the plausible zones when the epoch has them.
     blob: f32,
-    /// Motion outside the mask was big enough for the detector to look at the clip.
+    /// The detector is to look at this clip: it has motion, or it is outdoors where animals sit still.
     gated: bool,
     /// What the detector said (current model and parameters); `None` = not looked at.
     det: Option<Seen>,
@@ -115,6 +117,8 @@ struct MClip {
 struct Seen {
     verdict: String,
     person_seen: bool,
+    /// Both detectors looked: YOLO and MegaDetector.
+    both: bool,
 }
 
 impl MClip {
@@ -124,6 +128,10 @@ impl MClip {
     }
     fn unsure(&self) -> bool {
         self.det.as_ref().is_some_and(|d| d.verdict == "unsure")
+    }
+    /// Something moves, and both detectors say it is neither a person nor an animal.
+    fn wind(&self, bp: &BlockParams) -> bool {
+        !is_calm(self, bp) && self.blob <= bp.wind_max && self.det.as_ref().is_some_and(|d| d.both && !d.person_seen && (d.verdict == "none" || d.verdict == "bird"))
     }
     fn unchecked(&self) -> bool {
         self.gated && self.det.is_none()
@@ -213,7 +221,7 @@ fn blocks_with(role: &str, pol: Policy, clips: &[MClip], bp: &BlockParams, has_z
                     out.push(NewBlock { kind: "empty", t0: run[0].ts, t1: run.last().unwrap().ts, moving: run.iter().filter(|c| c.m_out_max >= TRACE).count() as i64, clips: run.iter().map(|c| to_clip(c, false)).collect(), reason, risk: "", unsure: 0, pending: 0 });
                 }
             }
-            for run in runs(clips, &|c| is_static(c, bp) && !c.finding() && !claimed.contains(c.path.as_str()), bp.split_gap, bp.max_span) {
+            for run in runs(clips, &|c| is_static(c, bp) && !c.finding() && !c.unsure() && !claimed.contains(c.path.as_str()), bp.split_gap, bp.max_span) {
                 if span_of(&run) < min_secs {
                     continue;
                 }
@@ -233,10 +241,16 @@ fn blocks_with(role: &str, pol: Policy, clips: &[MClip], bp: &BlockParams, has_z
             }
         }
         Policy::Calm => {
-            for run in runs(clips, &|c| is_calm(c, bp) && !c.finding(), bp.split_gap, bp.max_span) {
+            for run in runs(clips, &|c| is_calm(c, bp) && !c.finding() && !c.unsure(), bp.split_gap, bp.max_span) {
                 let zone = if has_zones { " в зонах «ходят люди/звери»" } else { "" };
                 let reason = format!("Нет движущегося пятна вне шумовой маски{zone}: крупнейшее < {} % кадра днём / < {} % ночью", pct1(bp.calm_day), pct1(bp.calm_night));
                 out.push(NewBlock { kind: "calm", t0: run[0].ts, t1: run.last().unwrap().ts, moving: run.iter().filter(|c| c.m_out_max >= TRACE).count() as i64, clips: run.iter().map(|c| to_clip(c, false)).collect(), reason, risk: "", unsure: 0, pending: 0 });
+            }
+            // MegaDetector does not take branches for animals (0 of 48 windy clips in the test), so
+            // what moves without anybody in it is junk too; on its own cards, never mixed with calm.
+            for run in runs(clips, &|c| c.wind(bp), bp.split_gap, bp.max_span) {
+                let reason = "Ветер и тени: движение есть, но обе модели (YOLO и MegaDetector) не нашли ни человека, ни зверя".to_string();
+                out.push(NewBlock { kind: "wind", t0: run[0].ts, t1: run.last().unwrap().ts, moving: run.len() as i64, clips: run.iter().map(|c| to_clip(c, false)).collect(), reason, risk: "", unsure: 0, pending: 0 });
             }
         }
         Policy::Coop => {
@@ -319,6 +333,72 @@ fn empty_confirmed(c: &MClip, buckets: &HashMap<i64, (u32, u32)>, step: i64) -> 
     }
 }
 
+/// Most clips one block of small change may hold.
+const SMALL_MAX_CLIPS: usize = 3000;
+
+/// Pieces too small to be worth a decision each are put together, in time order, until they weigh
+/// enough; what is left at the end of the epoch is one last block. Nothing judged junk is dropped
+/// silently: a quiet yard may consist of small pieces only. Blocks without junk go.
+fn pool_small(blocks: Vec<NewBlock>, min_bytes: i64) -> Vec<NewBlock> {
+    // Wind is another question to the user than silence, so the leftovers are not mixed.
+    let (wind, still): (Vec<_>, Vec<_>) = blocks.into_iter().partition(|b| b.kind == "wind");
+    let mut out = pool_kind(still, min_bytes);
+    out.extend(pool_kind(wind, min_bytes));
+    out
+}
+
+fn pool_kind(blocks: Vec<NewBlock>, min_bytes: i64) -> Vec<NewBlock> {
+    let junk = |b: &NewBlock| -> i64 { b.clips.iter().filter(|c| !c.3).map(|c| c.2).sum() };
+    let (mut out, mut small) = (Vec::new(), Vec::new());
+    for b in blocks {
+        if b.clips.iter().all(|c| c.3) {
+            continue;
+        }
+        if junk(&b) >= min_bytes || matches!(b.kind, "broken" | "whole") {
+            out.push(b);
+        } else {
+            small.push(b);
+        }
+    }
+    small.sort_by_key(|b| b.t0);
+    let mut pool: Option<(NewBlock, usize, i64)> = None;
+    let mut finish = |p: Option<(NewBlock, usize, i64)>| {
+        if let Some((mut b, pieces, _)) = p {
+            if pieces > 1 {
+                if b.kind != "wind" {
+                    b.kind = "small";
+                }
+                b.reason = format!("Мелочь: {pieces} коротких кусков, каждый слишком мал для отдельного решения. Правило то же: {}", b.reason);
+            }
+            out.push(b);
+        }
+    };
+    for b in small {
+        let bytes = junk(&b);
+        pool = match pool.take() {
+            None => Some((b, 1, bytes)),
+            Some((mut p, n, have)) => {
+                if have >= min_bytes || p.clips.len() + b.clips.len() > SMALL_MAX_CLIPS {
+                    finish(Some((p, n, have)));
+                    Some((b, 1, bytes))
+                } else {
+                    p.t1 = p.t1.max(b.t1);
+                    p.clips.extend(b.clips);
+                    p.moving += b.moving;
+                    p.unsure += b.unsure;
+                    p.pending += b.pending;
+                    if p.risk.is_empty() {
+                        p.risk = b.risk;
+                    }
+                    Some((p, n + 1, have + bytes))
+                }
+            }
+        };
+    }
+    finish(pool);
+    out
+}
+
 pub struct EpochStat {
     pub epoch: String,
     pub role: String,
@@ -335,7 +415,7 @@ pub struct EpochStat {
 
 fn decided_paths(conn: &Connection, camera_id: i64) -> rusqlite::Result<HashSet<String>> {
     let mut st = conn.prepare(
-        "SELECT bc.path FROM block_clips bc JOIN blocks b ON b.id=bc.block_id WHERE bc.camera_id=?1 AND b.status IN ('rejected','quarantined','restored','purged')",
+        "SELECT bc.path FROM block_clips bc JOIN blocks b ON b.id=bc.block_id WHERE bc.camera_id=?1 AND b.status IN ('approved','rejected','quarantined','restored','purged')",
     )?;
     let v = st.query_map([camera_id], |r| r.get::<_, String>(0))?.collect::<Result<_, _>>();
     v
@@ -344,7 +424,7 @@ fn decided_paths(conn: &Connection, camera_id: i64) -> rusqlite::Result<HashSet<
 fn load_clips(conn: &Connection, e: &EpochInfo, hash: &str, det_hash: &str, excluded: &HashSet<String>) -> rusqlite::Result<Vec<MClip>> {
     let (t0, t1) = e.ts_range();
     let mut st = conn.prepare(
-        "SELECT m.path, m.ts, m.size, m.dur, m.phase, m.m_out_max, m.blob_max, m.zblob_max, d.verdict, d.person_seen, d.hash FROM motion m
+        "SELECT m.path, m.ts, m.size, m.dur, m.phase, m.m_out_max, m.blob_max, m.zblob_max, d.verdict, d.person_seen, d.hash, d.model FROM motion m
          JOIN files f ON f.camera_id=m.camera_id AND f.path=m.path AND f.missing=0
          LEFT JOIN detect d ON d.camera_id=m.camera_id AND d.path=m.path AND d.state=1
          WHERE m.camera_id=?1 AND m.ts>=?2 AND m.ts<?3 AND m.hash=?4 AND m.state=1 ORDER BY m.ts",
@@ -361,14 +441,14 @@ fn load_clips(conn: &Connection, e: &EpochInfo, hash: &str, det_hash: &str, excl
             night: r.get::<_, Option<i64>>(4)?.unwrap_or(0) == 1,
             m_out_max: r.get::<_, Option<f64>>(5)?.unwrap_or(0.0) as f32,
             blob: zblob.unwrap_or(blob) as f32,
-            gated: r.get::<_, Option<f64>>(5)?.unwrap_or(0.0) as f32 >= gate,
+            gated: r.get::<_, Option<f64>>(5)?.unwrap_or(0.0) as f32 >= gate || crate::detect::looks_at_quiet(&e.role, r.get::<_, Option<i64>>(4)?.unwrap_or(0) == 1),
             det: {
                 // A result computed under other thresholds counts only when it found someone: a person or an
                 // animal found earlier is never proposed as junk while the detector has not looked again.
                 let current = r.get::<_, Option<String>>(10)?.as_deref() == Some(det_hash);
                 r.get::<_, Option<String>>(8)?
                     .filter(|v| current || v == "person" || v == "animal")
-                    .map(|verdict| Seen { verdict, person_seen: r.get::<_, i64>(9).unwrap_or(0) == 1 })
+                    .map(|verdict| Seen { verdict, person_seen: r.get::<_, i64>(9).unwrap_or(0) == 1, both: r.get::<_, String>(11).is_ok_and(|m| m.contains('+')) })
             },
         })
     })?;
@@ -382,21 +462,67 @@ fn load_clips(conn: &Connection, e: &EpochInfo, hash: &str, det_hash: &str, excl
     Ok(out)
 }
 
-fn insert_block(tx: &Connection, e: &EpochInfo, b: &NewBlock, params_text: &str) -> rusqlite::Result<(i64, i64)> {
+/// A number no block has ever had: decisions and packs of an AI point to blocks by number, also after
+/// the block itself is gone, so SQLite must not hand the same one out again.
+fn fresh_id(conn: &Connection) -> rusqlite::Result<i64> {
+    let last = db::kv_get(conn, "block_seq").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    let used: i64 = conn.query_row("SELECT max(coalesce((SELECT max(id) FROM blocks),0), coalesce((SELECT max(block_id) FROM decisions),0))", [], |r| r.get(0))?;
+    let id = last.max(used) + 1;
+    db::kv_set(conn, "block_seq", &id.to_string())?;
+    Ok(id)
+}
+
+fn insert_block(tx: &Connection, id: i64, e: &EpochInfo, b: &NewBlock, params_text: &str) -> rusqlite::Result<i64> {
     let junk: Vec<_> = b.clips.iter().filter(|c| !c.3).collect();
     let keep: Vec<_> = b.clips.iter().filter(|c| c.3).collect();
     let bytes: i64 = junk.iter().map(|c| c.2).sum();
     tx.execute(
-        "INSERT INTO blocks(camera_id,epoch_id,role,kind,t0,t1,clips,bytes,keep_clips,keep_bytes,moving,reason,risk,status,params,method,created,unsure,pending_detect,mver)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'new',?14,?15,?16,?17,?18,?19)",
-        params![e.camera_id, e.id, e.role, b.kind, b.t0, b.t1, junk.len() as i64, bytes, keep.len() as i64, keep.iter().map(|c| c.2).sum::<i64>(), b.moving, b.reason, b.risk, params_text, METHOD, db::now(), b.unsure, b.pending, e.mver],
+        "INSERT INTO blocks(camera_id,epoch_id,role,kind,t0,t1,clips,bytes,keep_clips,keep_bytes,moving,reason,risk,status,params,method,created,unsure,pending_detect,mver,id)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'new',?14,?15,?16,?17,?18,?19,?20)",
+        params![e.camera_id, e.id, e.role, b.kind, b.t0, b.t1, junk.len() as i64, bytes, keep.len() as i64, keep.iter().map(|c| c.2).sum::<i64>(), b.moving, b.reason, b.risk, params_text, METHOD, db::now(), b.unsure, b.pending, e.mver, id],
     )?;
-    let id = tx.last_insert_rowid();
     let mut st = tx.prepare_cached("INSERT INTO block_clips(block_id,camera_id,path,ts,size,keep,marked) VALUES(?1,?2,?3,?4,?5,?6,0)")?;
     for c in &b.clips {
         st.execute(params![id, e.camera_id, c.0, c.1, c.2, c.3 as i64])?;
     }
-    Ok((id, bytes))
+    Ok(bytes)
+}
+
+/// What the user and an AI have already put into open blocks: a rebuild must not lose it.
+struct Kept {
+    /// (epoch, kind, first second, last second, clips) -> (number, postponed, the AI's second look)
+    blocks: HashMap<(i64, String, i64, i64, i64), (i64, bool, String)>,
+    marked: Vec<String>,
+}
+
+impl Kept {
+    fn load(conn: &Connection, camera_id: i64) -> rusqlite::Result<Kept> {
+        let blocks = conn
+            .prepare("SELECT epoch_id,kind,t0,t1,clips,id,status,ai FROM blocks WHERE camera_id=?1 AND status IN ('new','later')")?
+            .query_map([camera_id], |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?), (r.get(5)?, r.get::<_, String>(6)? == "later", r.get(7)?))))?
+            .collect::<Result<_, _>>()?;
+        let marked = conn
+            .prepare("SELECT bc.path FROM block_clips bc JOIN blocks b ON b.id=bc.block_id WHERE bc.camera_id=?1 AND bc.marked=1 AND b.status IN ('new','later')")?
+            .query_map([camera_id], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(Kept { blocks, marked })
+    }
+
+    /// The same block as before the rebuild: it keeps its number.
+    fn same(&self, epoch: i64, b: &NewBlock) -> Option<&(i64, bool, String)> {
+        self.blocks.get(&(epoch, b.kind.to_string(), b.t0, b.t1, b.clips.iter().filter(|c| !c.3).count() as i64))
+    }
+
+    fn give_back(&self, conn: &Connection, id: i64, same: Option<&(i64, bool, String)>) -> rusqlite::Result<()> {
+        if let Some((_, later, ai)) = same {
+            conn.execute("UPDATE blocks SET ai=?2, status=CASE WHEN ?3 THEN 'later' ELSE status END WHERE id=?1", params![id, ai, later])?;
+        }
+        let mut st = conn.prepare_cached("UPDATE block_clips SET marked=1 WHERE block_id=?1 AND path=?2 AND keep=0")?;
+        for p in &self.marked {
+            st.execute(params![id, p])?;
+        }
+        Ok(())
+    }
 }
 
 /// Rebuilds the proposals of the given cameras (all when `None`). Blocks the user already
@@ -412,6 +538,7 @@ pub fn build(conn: &mut Connection, only_cameras: Option<&[i64]>) -> Result<Valu
     let mut stats: Vec<EpochStat> = Vec::new();
     for cam in &cam_ids {
         let tx = conn.transaction().map_err(e2s)?;
+        let kept = Kept::load(&tx, *cam).map_err(e2s)?;
         tx.execute("DELETE FROM block_clips WHERE block_id IN (SELECT id FROM blocks WHERE camera_id=?1 AND status IN ('new','later'))", [cam]).map_err(e2s)?;
         tx.execute("DELETE FROM blocks WHERE camera_id=?1 AND status IN ('new','later')", [cam]).map_err(e2s)?;
         let excluded = decided_paths(&tx, *cam).map_err(e2s)?;
@@ -454,15 +581,20 @@ pub fn build(conn: &mut Connection, only_cameras: Option<&[i64]>) -> Result<Valu
                 }
                 v
             };
-            for b in blocks {
+            for b in pool_small(blocks, min_bytes) {
                 let junk_bytes: i64 = b.clips.iter().filter(|c| !c.3).map(|c| c.2).sum();
                 let junk_clips = b.clips.iter().filter(|c| !c.3).count() as i64;
-                if junk_clips == 0 || (junk_bytes < min_bytes && b.kind != "broken") {
+                if b.kind == "small" {
                     st.small_bytes += junk_bytes;
                     st.small_clips += junk_clips;
-                    continue;
                 }
-                let (_, bytes) = insert_block(&tx, e, &b, &ptxt).map_err(e2s)?;
+                let same = kept.same(e.id, &b);
+                let id = match same {
+                    Some(k) => k.0,
+                    None => fresh_id(&tx).map_err(e2s)?,
+                };
+                let bytes = insert_block(&tx, id, e, &b, &ptxt).map_err(e2s)?;
+                kept.give_back(&tx, id, same).map_err(e2s)?;
                 st.blocks += 1;
                 st.bytes += bytes;
                 st.clips += junk_clips;
@@ -511,6 +643,7 @@ pub fn summary(conn: &Connection) -> rusqlite::Result<Value> {
     let (qb, qc, qbytes) = q("SELECT count(*), coalesce(sum(moved),0), coalesce(sum(moved_bytes),0) FROM quarantine_batches WHERE state IN ('done','restoring')")?;
     let (pb, pc, pbytes) = q("SELECT count(*), coalesce(sum(moved),0), coalesce(sum(moved_bytes),0) FROM quarantine_batches WHERE state='purged'")?;
     let (rb, rc, rbytes) = q("SELECT count(*), coalesce(sum(clips),0), coalesce(sum(bytes),0) FROM blocks WHERE status='rejected'")?;
+    let (ab, ac, abytes) = q("SELECT count(*), coalesce(sum(clips),0), coalesce(sum(bytes),0) FROM blocks WHERE status='approved'")?;
     let per_cam: Vec<Value> = conn
         .prepare("SELECT b.camera_id, c.name, count(*), sum(b.clips), sum(b.bytes) FROM blocks b JOIN cameras c ON c.id=b.camera_id WHERE b.status IN ('new','later') GROUP BY b.camera_id")?
         .query_map([], |r| Ok(json!({ "camera_id": r.get::<_, i64>(0)?, "camera": r.get::<_, String>(1)?, "blocks": r.get::<_, i64>(2)?, "clips": r.get::<_, i64>(3)?, "bytes": r.get::<_, i64>(4)? })))?
@@ -529,6 +662,7 @@ pub fn summary(conn: &Connection) -> rusqlite::Result<Value> {
         "quarantine": { "batches": qb, "clips": qc, "bytes": qbytes },
         "purged": { "batches": pb, "clips": pc, "bytes": pbytes },
         "rejected": { "blocks": rb, "clips": rc, "bytes": rbytes },
+        "approved": { "blocks": ab, "clips": ac, "bytes": abytes },
         "cameras": per_cam, "decisions": decisions,
     }))
 }
@@ -677,7 +811,7 @@ pub fn decide_soft(conn: &Connection, block_id: i64, action: &str, reason: &str)
         .query_row("SELECT camera_id,epoch_id,status,clips,bytes FROM blocks WHERE id=?1", [block_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
         .map_err(|_| "блок не найден".to_string())?;
     if status != "new" && status != "later" {
-        return Err("По этому блоку решение уже принято".into());
+        return Err("По этому блоку решение уже принято: сначала отмените его".into());
     }
     let new_status = match action {
         "reject" => "rejected",
@@ -695,6 +829,45 @@ pub fn decide_soft(conn: &Connection, block_id: i64, action: &str, reason: &str)
         params![block_id, cam, epoch, action, reason, marked, clips, bytes, features, db::now(), block_mver(conn, block_id)],
     )
     .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// "Yes, junk": the decision is remembered and the block waits for the move to the quarantine
+/// (`quarantine::start_approved`, one button for all of them, live mode only). Nothing on the share
+/// changes here, and until the move the approval can be taken back.
+pub fn approve(conn: &Connection, block_id: i64, except_marked: bool, dry: bool) -> Result<(), String> {
+    let e2s = |x: rusqlite::Error| x.to_string();
+    let (cam, epoch, status): (i64, i64, String) = conn.query_row("SELECT camera_id,epoch_id,status FROM blocks WHERE id=?1", [block_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(|_| "блок не найден".to_string())?;
+    if status != "new" && status != "later" {
+        return Err("По этому блоку решение уже принято: сначала отмените его".into());
+    }
+    let (n, bytes): (i64, i64) = conn
+        .query_row("SELECT count(*), coalesce(sum(size),0) FROM block_clips WHERE block_id=?1 AND keep=0 AND (?2=0 OR marked=0)", params![block_id, except_marked as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(e2s)?;
+    if n == 0 {
+        return Err("В блоке нечего переносить: все клипы отмечены или остаются".into());
+    }
+    let marked: i64 = conn.query_row("SELECT count(*) FROM block_clips WHERE block_id=?1 AND marked=1 AND keep=0", [block_id], |r| r.get(0)).map_err(e2s)?;
+    let features = features_json(conn, block_id).map_err(e2s)?;
+    let now = db::now();
+    conn.execute("UPDATE blocks SET status='approved', decided=?2, except_marked=?3 WHERE id=?1", params![block_id, now, except_marked as i64]).map_err(e2s)?;
+    conn.execute(
+        "INSERT INTO decisions(block_id,camera_id,epoch_id,action,reason,marked,clips,bytes,features,at,mver,dry) VALUES(?1,?2,?3,?4,'',?5,?6,?7,?8,?9,?10,?11)",
+        params![block_id, cam, epoch, if except_marked && marked > 0 { "approve_except" } else { "approve" }, marked, n, bytes, features, now, block_mver(conn, block_id), dry as i64],
+    )
+    .map_err(e2s)?;
+    Ok(())
+}
+
+/// Takes the last decision about a block back (until its files have moved).
+pub fn undo(conn: &Connection, block_id: i64) -> Result<(), String> {
+    let e2s = |x: rusqlite::Error| x.to_string();
+    let status: String = conn.query_row("SELECT status FROM blocks WHERE id=?1", [block_id], |r| r.get(0)).map_err(|_| "блок не найден".to_string())?;
+    if !matches!(status.as_str(), "approved" | "rejected" | "later") {
+        return Err(if status == "new" { "По этому блоку ещё нет решения" } else { "Файлы блока уже перенесены: верните их из карантина" }.into());
+    }
+    conn.execute("DELETE FROM decisions WHERE id=(SELECT max(id) FROM decisions WHERE block_id=?1 AND action<>'clip_verdict')", [block_id]).map_err(e2s)?;
+    conn.execute("UPDATE blocks SET status='new', decided=NULL, except_marked=0 WHERE id=?1", [block_id]).map_err(e2s)?;
     Ok(())
 }
 
@@ -792,7 +965,7 @@ pub fn simulate(conn: &Connection, e: &EpochInfo, m: &Method) -> rusqlite::Resul
         out.ready = !clips.is_empty();
         let verdicts = sim_verdicts(conn, e, m, &hash)?;
         for c in clips.iter_mut() {
-            c.det = verdicts.get(&c.path).map(|(v, seen)| Seen { verdict: v.clone(), person_seen: *seen });
+            c.det = verdicts.get(&c.path).map(|(v, seen)| Seen { both: c.det.as_ref().is_some_and(|d| d.both), verdict: v.clone(), person_seen: *seen });
         }
         out.findings = clips.iter().filter(|c| c.finding()).count() as i64;
         let mut v = blocks_with(&e.role, policy_for(&e.role, m), &clips, &bp, e.zones.contains("plausible"));
@@ -801,12 +974,9 @@ pub fn simulate(conn: &Connection, e: &EpochInfo, m: &Method) -> rusqlite::Resul
         }
         v
     };
-    for b in blocks {
+    for b in pool_small(blocks, bp.min_bytes) {
         let junk: Vec<_> = b.clips.iter().filter(|c| !c.3).collect();
         let bytes: i64 = junk.iter().map(|c| c.2).sum();
-        if junk.is_empty() || (bytes < bp.min_bytes && b.kind != "broken") {
-            continue;
-        }
         out.junk.extend(junk.iter().map(|c| (c.0.clone(), c.2)));
         out.blocks.push(SimBlock { kind: b.kind, t0: b.t0, t1: b.t1, clips: junk.len() as i64, bytes });
     }
@@ -834,6 +1004,63 @@ pub fn features_json(conn: &Connection, block_id: i64) -> rusqlite::Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_change_is_pooled_and_never_dropped() {
+        let piece = |i: i64, mb: i64, kind: &'static str| NewBlock { kind, t0: i * 1000, t1: i * 1000 + 100, clips: vec![(format!("{i}.mp4"), i * 1000, mb << 20, false)], reason: "тихо".into(), risk: "", moving: 1, unsure: 0, pending: 0 };
+        let v = vec![piece(5, 30, "calm"), piece(1, 30, "calm"), piece(2, 100, "calm"), piece(3, 40, "calm"), piece(4, 10, "calm"), piece(6, 1, "broken")];
+        let out = pool_small(v, 64 << 20);
+        let got: Vec<(&str, usize)> = out.iter().map(|b| (b.kind, b.clips.len())).collect();
+        assert_eq!(got, [("calm", 1), ("broken", 1), ("small", 2), ("small", 2)], "{got:?}");
+        assert_eq!(out[2].clips[0].0, "1.mp4", "in time order");
+        assert!(out[2].reason.contains("2 коротких"));
+        assert_eq!(pool_small(vec![piece(1, 3, "calm")], 64 << 20)[0].kind, "calm", "a single leftover keeps its own reason");
+        let mut kept = piece(1, 3, "static");
+        kept.clips[0].3 = true;
+        assert!(pool_small(vec![kept], 64 << 20).is_empty(), "nothing to delete: no block");
+    }
+
+    #[test]
+    fn wind_is_junk_only_when_both_detectors_found_nobody() {
+        let bp = BlockParams::default();
+        let windy = |i, both, verdict: &str, blob| {
+            let mut c = clip(i, 0.03, blob, false);
+            c.det = Some(Seen { verdict: verdict.into(), person_seen: false, both });
+            c
+        };
+        let kinds = |v: &[MClip]| blocks_of("garden", v, &bp, false).iter().map(|b| (b.kind, b.clips.len())).collect::<Vec<_>>();
+        assert_eq!(kinds(&[windy(0, true, "none", 0.05), windy(1, true, "bird", 0.05)]), [("wind", 2)]);
+        assert_eq!(kinds(&[windy(0, false, "none", 0.05)]), [], "YOLO alone misses too many animals");
+        assert_eq!(kinds(&[windy(0, true, "unsure", 0.05), windy(1, true, "animal", 0.05)]), []);
+        assert_eq!(kinds(&[windy(0, true, "none", 0.6)]), [], "half of the picture moves: somebody should look");
+        let calm = clip(1, 0.0005, 0.0, false);
+        assert_eq!(kinds(&[windy(0, true, "none", 0.05), calm]), [("calm", 1), ("wind", 1)], "never on one card");
+    }
+
+    #[test]
+    fn a_rebuild_keeps_numbers_marks_and_what_the_ai_said() {
+        let mut conn = db::open_memory();
+        conn.execute("INSERT INTO cameras(id,name,first_ts,last_ts) VALUES(1,'desk',8640000,8800000)", []).unwrap();
+        conn.execute("INSERT INTO rollup(camera_id,day,hour,clips,bytes) VALUES(1,100,0,6,1)", []).unwrap();
+        conn.execute("INSERT INTO epochs(id,camera_id,start_day,origin,role,confirmed,created,updated) VALUES(5,1,100,'first','test',1,0,0)", []).unwrap();
+        let file = |conn: &Connection, i: i64| conn.execute("INSERT INTO files(camera_id,path,top,size,ts,ts_src,seen_run) VALUES(1,?1,'',100000000,?2,0,1)", params![format!("{i}.mp4"), 8640000 + i * 60]).unwrap();
+        (0..5).for_each(|i| {
+            file(&conn, i);
+        });
+        // An old decision about a block that is long gone: its number must not come back.
+        conn.execute("INSERT INTO decisions(block_id,camera_id,epoch_id,action,clips,bytes,features,at) VALUES(40,1,5,'approve',1,1,'{}',0)", []).unwrap();
+        build(&mut conn, None).unwrap();
+        let row = |conn: &Connection| conn.query_row("SELECT b.id,b.status,b.ai,(SELECT group_concat(path) FROM block_clips WHERE block_id=b.id AND marked=1) FROM blocks b", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?))).unwrap();
+        assert_eq!(row(&conn), (41, "new".into(), String::new(), None));
+        decide_soft(&conn, 41, "later", "").unwrap();
+        mark(&conn, 41, "2.mp4", true).unwrap();
+        conn.execute("UPDATE blocks SET ai='{\"verdict\":\"junk\"}'", []).unwrap();
+        build(&mut conn, None).unwrap();
+        assert_eq!(row(&conn), (41, "later".into(), "{\"verdict\":\"junk\"}".into(), Some("2.mp4".into())), "nothing changed: the same block");
+        file(&conn, 9);
+        build(&mut conn, None).unwrap();
+        assert_eq!(row(&conn), (42, "new".into(), String::new(), Some("2.mp4".into())), "another block: a new number, the user's mark stays");
+    }
 
     fn clip(i: i64, m: f32, blob: f32, night: bool) -> MClip {
         MClip { path: format!("c{i}.mp4"), ts: 1_000_000 + i * 60, size: 5 << 20, dur: 60, night, m_out_max: m, blob, gated: m >= TRACE, det: None }
@@ -923,7 +1150,7 @@ mod tests {
     }
 
     fn seen(c: &mut MClip, verdict: &str, person_seen: bool) {
-        c.det = Some(Seen { verdict: verdict.into(), person_seen });
+        c.det = Some(Seen { verdict: verdict.into(), person_seen, both: false });
     }
 
     #[test]

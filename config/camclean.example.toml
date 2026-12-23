@@ -1,5 +1,7 @@
 # Copy to camclean.toml (git-ignored) and adjust.
 
+version = 2                        # of this file's format; leave as it is
+
 [archive]
 root = '\\nas\Camera'            # SMB share with one folder per camera
 quarantine = "_camclean_quarantine"  # folder inside root; approved junk is moved here
@@ -14,6 +16,8 @@ db = "data/camclean.sqlite"
 cache = "cache"                    # day frames, thumbnails, previews (local disk)
 profiles = "profiles"              # epoch profiles <camera>.toml are written here (git-ignored)
 backups = "backup"                 # backups of everything typed in by hand (git-ignored); put it on another disk if you can
+packs = "packs"                    # work packs for an AI: pictures + a prompt (git-ignored)
+films = "films"                    # time-lapse films (git-ignored)
 auto_backup = true                 # a copy by itself, at most every 6 hours and only when something changed (last 30 kept)
 
 [tools]
@@ -30,12 +34,17 @@ prevent_sleep = true
 listen = "127.0.0.1:8737"
 open_browser = true
 
+[detect]
+model = "models/yolov8s.onnx"      # people, cats, dogs, birds; both files: python tools/get_models.py
+second = "models/megadetector.onnx" # wild animals; optional, but finds 2-3 times more of them than YOLO
+
 [ai]
 budget_eur = 10.0                  # hard cap for cloud spending over the whole archive
 order = ["ollama", "gemini"]       # cheapest first
-never_cloud_roles = ["nursery"]    # enforced at send time; rooms/street need the epoch's consent
-cloud = "dry"                      # off | dry (grids and forecast only, nothing sent) | on
-cloud_people = false               # clips where YOLO suspects a person stay local
+never_cloud_roles = []             # roles that never leave this PC, e.g. ["nursery"]
+person_conf = 0.15                 # a frame leaves this PC only when no detector sees a person even this weakly (0.05..0.35)
+cloud = "dry"                      # off | dry (only when you press the button) | on (the autopilot asks by itself)
+executor = "gemini"                # who the autopilot asks: gemini | openrouter | none
 min_conf = 0.6                     # weaker answers do not change the verdict
 
 [ai.ollama]
@@ -46,16 +55,22 @@ threads = 4                        # CPU threads for Ollama, 0 = Ollama decides
 timeout_secs = 900
 
 [ai.gemini]
-model = "gemini-2.5-flash-lite"
+model = "gemini-3.1-flash-lite"
 url = "https://generativelanguage.googleapis.com"
-key_env = "GEMINI_API_KEY"         # the key itself never goes into this file
+key_env = "GEMINI_API_KEY_CAMERA_CLEANER_AND_CONVERTER"         # the key itself never goes into this file
 key_file = ""                      # or a file outside git, e.g. "local/gemini.key"
-usd_in_per_m = 0.10                # price per 1M input tokens, USD
-usd_out_per_m = 0.40               # price per 1M output tokens, USD
+usd_in_per_m = 0.25                # price per 1M input tokens, USD
+usd_out_per_m = 1.50               # price per 1M output tokens, USD
 eur_per_usd = 0.95
 timeout_secs = 120
 batch = true                       # cloud = "on": send through Google's Batch API: about half the price, the answer comes later (within 24 h, usually sooner)
 batch_discount = 0.5               # share of the normal price a batch costs (used for the forecast and the budget reserve)
+
+[ai.openrouter]
+model = "qwen/qwen3.7-flash"
+url = "https://openrouter.ai/api/v1"
+key_env = "OPENROUTER_API_KEY_CAMERA_CLEANER_AND_CONVERTER"
+key_file = ""
 
 [convert]                          # stage M6: re-encode what is left to H.265
 mode = "dry"                       # "dry" = copy, encode and verify locally, the share is not touched; "live" = replace (original -> quarantine)

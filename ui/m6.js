@@ -32,8 +32,10 @@ function m6JobBar() {
   }
   const m = MJOB;
   if (m && m.running) {
-    const n = (m.todo || 0);
-    return `<b>📅 Раз в месяц</b><span>${esc(m.step || "старт")}</span><span>${n ? `${int(m.done)} / ${int(n)} (${pct(m.done, n)})` : ""}${m.share_waiting ? " · ⏳ жду шару" : ""}</span>
+    const n = (m.todo || 0), cam = m.kind === "camera" ? (m.extra || {}).camera : null;
+    // On the camera's own page the big panel already shows it.
+    if (cam && currentRoute().page === "cam" && currentRoute().arg === cam) return "";
+    return `<b>${cam ? `<a href="${flCam(cam)}">🤖 ${esc(cam)}</a>` : "📅 Раз в месяц"}</b><span>${esc(m.step || "старт")}</span><span>${n ? `${int(m.done)} / ${int(n)} (${pct(m.done, n)})` : ""}${m.share_waiting ? " · ⏳ жду шару" : ""}</span>
       <div class="bar"><i style="width:${n ? (100 * m.done) / n : 0}%"></i></div>
       <button data-m6="mstop" ${m.stopping ? "disabled" : ""}>${m.stopping ? "Останавливаю…" : "⏹ Остановить"}</button>`;
   }
@@ -45,7 +47,7 @@ function m6Running() { return !!((CJOB && CJOB.running) || (MJOB && MJOB.running
 // live refresh of the open screens while a job runs (called from poll())
 async function m6Tick(route) {
   if (route.page === "convert" && CJOB && CJOB.running) { await cvRefreshLive(); }
-  if (route.page === "monthly" && MJOB && MJOB.running) { await mnRefreshLive(); }
+  if (route.page === "monthly" && MJOB && MJOB.running && MJOB.kind !== "camera") { await mnRefreshLive(); }
 }
 
 // ================================================================= 🎞️ Конвертер
@@ -85,7 +87,7 @@ function cvQualityRow(e) {
     <label>звук <select data-q="audio"><option value="copy" ${q.audio === "copy" ? "selected" : ""}>как есть (если можно)</option><option value="aac" ${q.audio === "aac" ? "selected" : ""}>AAC 64k</option><option value="none" ${q.audio === "none" ? "selected" : ""}>без звука</option></select></label>
     <label title="Если сжатие даёт меньше — оригинал остаётся">мин. экономия <input type="number" data-q="min_saving_pct" min="0" max="90" value="${q.min_saving_pct}" style="width:60px"> %</label>
     <label title="Свежие клипы не трогаем (камера может ещё писать)">возраст ≥ <input type="number" data-q="min_age_hours" min="0" value="${q.min_age_hours}" style="width:60px"> ч</label>
-    <button data-m6="qsave" data-id="${e.id}">💾 Сохранить качество</button>${gdFlowBtns({ save: "cvq", step: "cqual", key: "q:" + e.id, id: e.id, label: "💾➡️ и дальше", skipLabel: "⏭ Пропустить" })}
+    <button data-m6="qsave" data-id="${e.id}">💾 Сохранить качество</button>
   </div>`;
 }
 
@@ -282,7 +284,7 @@ function mnStepsHtml(steps) {
 function mnLiveHtml() {
   const j = MJOB, last = MS && MS.last;
   if (!last) return "";
-  const running = j && j.running;
+  const running = j && j.running && j.kind !== "camera";
   const head = running ? `⏳ Идёт прогон «Раз в месяц» · ${esc(j.step || "")}` : last.state === "error" ? `❌ Последний прогон остановился с ошибкой: ${esc((j && j.error) || "см. шаги")}` : last.state === "stopped" ? "⏸️ Последний прогон остановлен" : `✅ Последний прогон закончен ${ftime(last.finished)}`;
   return `<div class="hint ${running ? "" : last.state === "error" ? "bad" : last.state === "stopped" ? "warn" : "ok"}">${head}</div>${mnStepsHtml(last.steps)}
     ${j && j.notes && j.notes.length ? `<ul class="muted" style="font-size:12px">${j.notes.slice(-6).map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}`;
@@ -306,7 +308,7 @@ function mnPlanHtml() {
     <p class="muted" style="font-size:12px">Оценка по скорости прошлых прогонов (пока их не было — по замерам этапов) и доле мусора на вашем архиве; сам индекс может найти больше клипов, чем известно сейчас. Камеры «не анализировалась» не участвуют: для них сначала обычный путь (профиль → движение → блоки).</p>
     <div class="toolbar">
       <button class="primary" data-m6="mstart" ${running || (CJOB && CJOB.running) ? "disabled" : ""}>📅 Запустить «Раз в месяц»</button>
-      <label title="Облако спросит о спорных клипах только если оно включено в настройках, хватает бюджета и эпоха не детская"><input type="checkbox" id="mn-cloud" ${P.cloud_mode === "on" ? "" : "disabled"}> спрашивать и облако (режим: ${esc(P.cloud_mode)})</label>
+      <label title="Облако спросит о спорных клипах только если оно включено в настройках, хватает бюджета и на кадре нет человека"><input type="checkbox" id="mn-cloud" ${P.cloud_mode === "on" ? "" : "disabled"}> спрашивать и облако (режим: ${esc(P.cloud_mode)})</label>
       <button data-m6="mplan">🔄 Пересчитать план</button>
     </div>
     <p class="muted" style="font-size:12px">Прогон только читает шару: индекс → кадры новых дней → проверка сцены → движение → люди и звери → Ollama → блоки. Эпоха по умолчанию продолжается; если кадры новых дней сильно другие, камера пропускается и вы увидите «возможно, новая эпоха». Ничего не удаляется и не заменяется: блоки ждут вашего решения, пережатие — отдельная кнопка после чистки.</p>`;
@@ -369,7 +371,7 @@ function cvSettingsHtml(s) {
     <label class="row"><span>🤫 «Тихие» часы: один поток, 2 потока ffmpeg (пока вы работаете)</span><input type="text" id="s-cquiet" value="${esc((s.convert_quiet_hours || []).join(", "))}" placeholder="09:00-18:00"></label>
     <label class="row"><span>📄 Файл camera-profiles.json старого конвертера (необязательно)</span><input type="text" id="s-clegacy" value="${esc(s.convert_legacy_profiles || "")}"><small>Берётся только качество по камерам; применяется кнопкой «Учесть журнал старого конвертера» на экране «Конвертер».</small></label>
     <label class="row"><span>🔎 Путь к ffprobe (пусто — рядом с ffmpeg)</span><input type="text" id="s-cprobe" value="${esc(s.ffprobe || "")}"></label>
-    <div class="toolbar"><button class="primary" data-m6="csetsave">💾 Сохранить настройки конвертера</button>${gdFlowBtns({ save: "cvset" })}<span id="cvsetres" class="muted"></span></div>`;
+    <div class="toolbar"><button class="primary" data-m6="csetsave">💾 Сохранить настройки конвертера</button><span id="cvsetres" class="muted"></span></div>`;
 }
 
 async function m6SettingsLoad() {

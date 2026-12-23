@@ -86,7 +86,7 @@ pub fn plan(conn: &Connection, cfg: &Config) -> Result<Value, String> {
     let (mut t_junk, mut t_save, mut t_conv_bytes) = (0f64, 0f64, 0i64);
     // share of the archive that turned out to be junk on this installation (decided blocks + proposed)
     let (junk_b, all_b): (i64, i64) = conn
-        .query_row("SELECT coalesce((SELECT sum(bytes) FROM blocks WHERE status IN ('quarantined','purged','new','later')),0), coalesce((SELECT sum(bytes) FROM cameras),0)", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row("SELECT coalesce((SELECT sum(bytes) FROM blocks WHERE status IN ('approved','quarantined','purged','new','later')),0), coalesce((SELECT sum(bytes) FROM cameras),0)", [], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(E2S)?;
     let junk_share = if all_b > 0 { junk_b as f64 / all_b as f64 } else { 0.0 };
     let eps = convert::epoch_ranges(conn, cfg, None).map_err(E2S)?;
@@ -155,9 +155,9 @@ pub fn plan(conn: &Connection, cfg: &Config) -> Result<Value, String> {
 fn ai_spend(conn: &Connection, cfg: &Config) -> Value {
     let since = db::now() - 30 * 86400;
     let (n, eur): (i64, f64) = conn
-        .query_row("SELECT count(*), coalesce(sum(cost_eur),0) FROM ai_requests WHERE provider='gemini' AND state='ok' AND at>=?1", [since], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row("SELECT count(*), coalesce(sum(cost_eur),0) FROM ai_requests WHERE provider<>'ollama' AND state='ok' AND at>=?1", [since], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap_or((0, 0.0));
-    let spent_total: f64 = conn.query_row("SELECT coalesce(sum(cost_eur),0) FROM ai_requests WHERE provider='gemini' AND state='ok'", [], |r| r.get(0)).unwrap_or(0.0);
+    let spent_total: f64 = conn.query_row("SELECT coalesce(sum(cost_eur),0) FROM ai_requests WHERE provider<>'ollama' AND state='ok'", [], |r| r.get(0)).unwrap_or(0.0);
     json!({ "last30_requests": n, "last30_eur": eur, "budget_eur": cfg.ai.budget_eur, "spent_total_eur": spent_total, "left_eur": (cfg.ai.budget_eur - spent_total).max(0.0), "cloud": cfg.ai.cloud_mode() })
 }
 
@@ -301,7 +301,7 @@ pub fn start(h: Handles, cfg: Config, db_path: PathBuf, opts: MOpts) -> Result<i
 }
 
 /// Waits for the index / epochs job of the app, passing the stop request on.
-fn wait_other(m: &StageJob, running: &dyn Fn() -> bool, stop: &dyn Fn(), msg: &dyn Fn() -> String) {
+pub(crate) fn wait_other(m: &StageJob, running: &dyn Fn() -> bool, stop: &dyn Fn(), msg: &dyn Fn() -> String) {
     let mut stopped = false;
     while running() {
         if m.cancelled() && !stopped {

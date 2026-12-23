@@ -118,9 +118,10 @@ pub fn router(app: Shared) -> Router {
         .route("/m5.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/m5.js")) }))
         .route("/m6.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/m6.js")) }))
         .route("/backup.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/backup.js")) }))
-        .route("/guide.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/guide.js")) }))
+        .route("/flow.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/flow.js")) }))
+        .route("/deck.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/deck.js")) }))
+        .route("/flow.css", get(|| async { page("text/css; charset=utf-8", include_str!("../ui/flow.css")) }))
         .route("/aistatus.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/aistatus.js")) }))
-        .route("/readiness.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("../ui/readiness.js")) }))
         .route("/style.css", get(|| async { page("text/css; charset=utf-8", include_str!("../ui/style.css")) }))
         .route("/api/overview", get(overview))
         .route("/api/camera/{name}", get(camera))
@@ -130,7 +131,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/index/stop", post(index_stop))
         .route("/api/settings", get(settings_get).post(settings_set))
         .route("/api/check-root", get(check_root))
-        .route("/api/guide-done", post(guide_done))
+        .merge(crate::flow_api::routes())
         .merge(crate::epochs_api::routes())
         .merge(crate::stage_api::routes())
         .merge(crate::ai_api::routes())
@@ -175,13 +176,12 @@ async fn overview(State(app): State<Shared>) -> ApiResult {
         let years: Vec<Value> = st
             .query_map([], |r| Ok(json!({ "camera": r.get::<_, String>(0)?, "year": r.get::<_, i64>(1)?, "clips": r.get::<_, i64>(2)?, "bytes": r.get::<_, i64>(3)? })))?
             .collect::<Result<_, _>>()?;
-        let guide_done = db::kv_get(conn, "guide_done").is_some();
         let (epochs_total, epochs_confirmed): (i64, i64) = // boundaries (every epoch but the first)
            
             conn.query_row("SELECT coalesce(sum(origin<>'first'),0), coalesce(sum(confirmed AND origin<>'first'),0) FROM epochs", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let frames_ok: i64 = conn.query_row("SELECT count(*) FROM epoch_days WHERE state=1", [], |r| r.get(0))?;
         let last_index: Option<i64> = conn.query_row("SELECT max(finished) FROM runs WHERE kind='index' AND state='done'", [], |r| r.get(0))?;
-        Ok(json!({ "cameras": cameras, "years": years, "guide_done": guide_done, "last_index": last_index, "bounds_total": epochs_total, "bounds_confirmed": epochs_confirmed, "frames_ok": frames_ok, "blocks": crate::blocks::summary(conn)? }))
+        Ok(json!({ "cameras": cameras, "years": years, "last_index": last_index, "bounds_total": epochs_total, "bounds_confirmed": epochs_confirmed, "frames_ok": frames_ok, "blocks": crate::blocks::summary(conn)? }))
     })
     .await?;
     let mut data = data;
@@ -413,10 +413,6 @@ async fn check_root(Query(q): Query<HashMap<String, String>>, State(app): State<
     }))
 }
 
-async fn guide_done(State(app): State<Shared>) -> ApiResult {
-    with_db(&app, |conn| db::kv_set(conn, "guide_done", "1")).await?;
-    Ok(Json(json!({ "ok": true })))
-}
 
 /// Starts the server; returns when it stops. Prints the address, opens the browser.
 pub async fn serve(app: Shared) -> Result<(), String> {
@@ -439,6 +435,7 @@ pub async fn serve(app: Shared) -> Result<(), String> {
     crate::stage_api::spawn_background(app.clone());
     spawn_auto_backup(app.clone());
     crate::ai_api::spawn_batch_watch(app.clone());
+    crate::flow_api::spawn_pack_watch(app.clone());
     eprintln!("🧹 camclean: интерфейс на {url}  (Ctrl+C — выход)");
     if open {
         open_browser(&url);

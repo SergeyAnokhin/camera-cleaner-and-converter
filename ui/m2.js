@@ -5,7 +5,7 @@
 let SJOB = null, AJOB = null, M2 = null, BLK = null, m2Sel = null, m2Scope = "dense", m2Limit = "", m2Built = null, m2Samples = true;
 
 const KIND_LABEL = { profile: "🎚️ Профиль", motion: "🏃 Движение", detect: "🎯 Люди и звери", escalate: "🤖 ИИ для спорного", apply: "🗑️ Перенос в карантин", restore: "↩️ Возврат из карантина", purge: "🔥 Окончательное удаление", learn: "🧠 Пересчёт после правки методики" };
-const BLOCK_KIND = { static: "статика", calm: "без движения вне маски", whole: "вся эпоха", coop: "по дням", trap: "статика", empty: "пустая комната", broken: "битые файлы" };
+const BLOCK_KIND = { static: "статика", calm: "без движения вне маски", wind: "ветер и тени", whole: "вся эпоха", coop: "по дням", trap: "статика", empty: "пустая комната", broken: "битые файлы" };
 const RISK_TEXT = { needs_detect: "В части клипов с движением детектор людей и хищников ещё не работал (этап «Люди и звери»): запустите его на экране «Этапы» и пересоберите блоки либо решайте строго по кадрам." };
 const BATCH_STATE = { planned: ["в очереди", ""], moving: ["⏳ переносится", "run"], done: ["✅ в карантине", "ok"], dry: ["🧪 сухой прогон", "warn"], restoring: ["⏳ возвращается", "run"], restored: ["↩️ возвращено", ""], purging: ["⏳ удаляется", "run"], purged: ["🔥 удалено", ""] };
 const fclk = (ts) => { const d = new Date(ts * 1000); return `${p2(d.getHours())}:${p2(d.getMinutes())}`; };

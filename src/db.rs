@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use std::path::Path;
 
 /// Current schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE cameras (
@@ -413,6 +413,64 @@ CREATE INDEX ai_batch_items_clip ON ai_batch_items (camera_id, path);
 ALTER TABLE ai_requests ADD COLUMN batch_id INTEGER;
 ";
 
+/// The camera path (`flow.rs`): the person gate's memory, AI packs and their answers, suggestions for
+/// epochs, films, and approvals that wait for the move. Additive only.
+const SCHEMA_V9: &str = "
+CREATE TABLE person_checks (              -- the person gate looked at this frame on this PC
+  key TEXT PRIMARY KEY,                   -- detector + care + camera + clip + second
+  person INTEGER NOT NULL,                -- 1 = a person may be there: the frame never leaves
+  at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE packs (
+  id INTEGER PRIMARY KEY,
+  camera_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,                     -- scenes | clips | blocks
+  dir TEXT NOT NULL,                      -- folder name inside [storage] packs
+  state TEXT NOT NULL,                    -- building | ready | done | dropped
+  items TEXT NOT NULL,                    -- JSON: [{id, ...}] what each picture and cell shows (stays on this PC)
+  images INTEGER NOT NULL DEFAULT 0,
+  locked INTEGER NOT NULL DEFAULT 0,      -- frames the person gate kept on this PC
+  created INTEGER NOT NULL
+);
+CREATE INDEX packs_cam ON packs (camera_id, kind, state);
+CREATE TABLE pack_answers (
+  id INTEGER PRIMARY KEY,
+  pack_id INTEGER NOT NULL,
+  executor TEXT NOT NULL,                 -- claude | gemini | openrouter | ollama
+  model TEXT NOT NULL,
+  answers TEXT NOT NULL,                  -- JSON, already read and cleaned
+  answered INTEGER NOT NULL,              -- how many items of the pack got a usable answer
+  tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
+  cost_eur REAL NOT NULL DEFAULT 0, ms INTEGER NOT NULL DEFAULT 0,
+  hash TEXT NOT NULL,                     -- fingerprint of the answer file: the same file is read once
+  at INTEGER NOT NULL
+);
+CREATE INDEX pack_answers_pack ON pack_answers (pack_id);
+CREATE TABLE films (
+  id INTEGER PRIMARY KEY,
+  camera_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,                     -- days (one frame per day) | clips (one frame per clip of a block or a span)
+  title TEXT NOT NULL,
+  file TEXT NOT NULL,                     -- file name inside [storage] films
+  t0 INTEGER NOT NULL, t1 INTEGER NOT NULL,
+  frames INTEGER NOT NULL, fps INTEGER NOT NULL,
+  bytes INTEGER NOT NULL, secs REAL NOT NULL,   -- how long it took to make
+  block_id INTEGER,
+  created INTEGER NOT NULL
+);
+CREATE INDEX films_cam ON films (camera_id, created);
+ALTER TABLE epochs ADD COLUMN ai TEXT NOT NULL DEFAULT '';               -- JSON: what an AI suggested (name, role, areas); shown until confirmed
+ALTER TABLE blocks ADD COLUMN ai TEXT NOT NULL DEFAULT '';               -- JSON: second look of an AI (verdict, words, living things)
+ALTER TABLE blocks ADD COLUMN except_marked INTEGER NOT NULL DEFAULT 0;  -- an approval that waits for the move: the marked clips stay
+";
+
+#[cfg(test)]
+pub fn open_memory() -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    migrate(&conn).unwrap();
+    conn
+}
+
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -459,6 +517,12 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         if v < 8 {
             conn.execute_batch(SCHEMA_V8)?;
         }
+        if v < 9 {
+            conn.execute_batch(SCHEMA_V9)?;
+            // The old epoch screen ticked "no cloud" for every nursery by itself. The user has decided that
+            // any room may be shown once the person gate has passed the frame, so that tick is not theirs.
+            conn.execute("UPDATE epochs SET no_cloud=0 WHERE role='nursery'", [])?;
+        }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
     })();
     match result {
@@ -495,4 +559,30 @@ pub fn fnv_hex(parts: &[&[u8]]) -> String {
         h = h.wrapping_mul(0x100000001b3);
     }
     format!("{h:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A database of the previous version: everything stays, the forced ban of the nursery goes.
+    #[test]
+    fn version_8_moves_to_9_and_only_the_forced_ban_is_lifted() {
+        let c = Connection::open_in_memory().unwrap();
+        for s in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8] {
+            c.execute_batch(s).unwrap();
+        }
+        c.execute_batch(
+            "INSERT INTO epochs(id,camera_id,start_day,name,role,no_cloud,created,updated) VALUES(1,1,0,'a','nursery',1,0,0),(2,1,9,'b','garden',1,0,0);
+             PRAGMA user_version=8;",
+        )
+        .unwrap();
+        migrate(&c).unwrap();
+        let ban = |id: i64| c.query_row("SELECT no_cloud FROM epochs WHERE id=?1", [id], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((ban(1), ban(2)), (0, 1), "a ban the user chose stays");
+        c.execute("UPDATE epochs SET no_cloud=1 WHERE id=1", []).unwrap();
+        migrate(&c).unwrap();
+        assert_eq!(ban(1), 1, "done once: a later ban of the nursery is the user's own");
+        assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+    }
 }

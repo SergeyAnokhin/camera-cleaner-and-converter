@@ -30,6 +30,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/block/{id}", get(block_detail))
         .route("/api/block/{id}/mark", post(block_mark))
         .route("/api/block/{id}/decide", post(block_decide))
+        .route("/api/blocks/move", post(blocks_move))
         .route("/api/apply/job", get(apply_job))
         .route("/api/apply/stop", post(apply_stop))
         .route("/api/quarantine", get(quarantine_list))
@@ -200,7 +201,7 @@ async fn blocks_list(State(app): State<Shared>, Query(q): Query<HashMap<String, 
             },
             None => None,
         };
-        let statuses: &[&str] = if all { &["new", "later", "rejected", "quarantined", "restored", "purged"] } else { &["new", "later"] };
+        let statuses: &[&str] = if all { &["new", "later", "approved", "rejected", "quarantined", "restored", "purged"] } else { &["new", "later"] };
         let list = blocks::list(conn, cid, statuses, limit)?;
         let total: (i64, i64, i64) = conn.query_row(
             "SELECT count(*), coalesce(sum(clips),0), coalesce(sum(bytes),0) FROM blocks WHERE status IN ('new','later') AND (?1 IS NULL OR camera_id=?1)",
@@ -208,7 +209,7 @@ async fn blocks_list(State(app): State<Shared>, Query(q): Query<HashMap<String, 
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         let decided: (i64, i64, i64) = conn.query_row(
-            "SELECT count(*), coalesce(sum(clips),0), coalesce(sum(bytes),0) FROM blocks WHERE status IN ('quarantined','purged') AND (?1 IS NULL OR camera_id=?1)",
+            "SELECT count(*), coalesce(sum(clips),0), coalesce(sum(bytes),0) FROM blocks WHERE status IN ('approved','quarantined','purged') AND (?1 IS NULL OR camera_id=?1)",
             [cid],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
@@ -255,18 +256,35 @@ async fn block_decide(State(app): State<Shared>, Path(id): Path<i64>, Json(v): J
             result(res)
         }
         "approve" | "approve_except" => {
-            busy_apply(&app)?;
-            let cfg = app.cfg.read().unwrap().clone();
-            let (cfg2, except) = (cfg.clone(), action == "approve_except");
-            let planned = with_db(&app, move |conn| Ok(match quarantine::plan(conn, &cfg2, id, except, &reason) { Ok(b) => json!({ "ok": true, "batch": b }), Err(e) => json!({ "ok": false, "error": e }) })).await?;
-            let planned = result(planned)?.0;
-            let batch = planned["batch"].as_i64().unwrap_or(0);
-            let (job, db_path, live) = (app.ajob.clone(), PathBuf::from(&cfg.storage.db), cfg.cleanup.is_live());
-            tokio::task::spawn_blocking(move || quarantine::start(job, cfg, db_path, quarantine::Action::Apply, batch)).await.map_err(internal)?.map_err(bad)?;
-            Ok(Json(json!({ "ok": true, "batch": batch, "dry": !live })))
+            let (dry, except) = (!app.cfg.read().unwrap().cleanup.is_live(), action == "approve_except");
+            let res = with_db(&app, move |conn| Ok(match blocks::approve(conn, id, except, dry) { Ok(()) => json!({ "ok": true, "dry": dry }), Err(e) => json!({ "ok": false, "error": e }) })).await?;
+            result(res)
+        }
+        "undo" => {
+            let res = with_db(&app, move |conn| Ok(match blocks::undo(conn, id) { Ok(()) => json!({ "ok": true }), Err(e) => json!({ "ok": false, "error": e }) })).await?;
+            result(res)
         }
         _ => Err(bad("неизвестное действие")),
     }
+}
+
+/// One button for everything approved: the only place where the cleanup touches the share.
+async fn blocks_move(State(app): State<Shared>, body: Option<Json<Value>>) -> ApiResult {
+    busy_apply(&app)?;
+    let camera = body.as_ref().and_then(|Json(v)| v.get("camera")).and_then(Value::as_str).map(String::from);
+    let (cfg, job) = (app.cfg.read().unwrap().clone(), app.ajob.clone());
+    let db_path = PathBuf::from(&cfg.storage.db);
+    let n = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let id = match camera {
+            Some(name) => Some(db::open(&db_path).map_err(|e| e.to_string())?.query_row("SELECT id FROM cameras WHERE name=?1", [&name], |r| r.get::<_, i64>(0)).map_err(|_| "камера не найдена".to_string())?),
+            None => None,
+        };
+        quarantine::start_approved(job, cfg, db_path, id)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(bad)?;
+    Ok(Json(json!({ "ok": true, "blocks": n })))
 }
 
 async fn quarantine_list(State(app): State<Shared>) -> ApiResult {
@@ -390,7 +408,7 @@ fn run_ffmpeg(ffmpeg: &str, args: &[String], limit: Duration) -> Result<(), Stri
     }
 }
 
-fn file_response(bytes: Vec<u8>, ctype: &'static str, headers: &HeaderMap) -> Response {
+pub(crate) fn file_response(bytes: Vec<u8>, ctype: &'static str, headers: &HeaderMap) -> Response {
     let total = bytes.len();
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));

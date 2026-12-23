@@ -190,7 +190,7 @@ pub struct QClip {
 fn queue_where(skip_dry: bool) -> String {
     format!(
         "FROM files f WHERE f.camera_id=?1 AND f.missing=0 AND f.ts>=?2 AND f.ts<?3 AND f.size>=?4
-         AND NOT EXISTS (SELECT 1 FROM block_clips bc JOIN blocks b ON b.id=bc.block_id WHERE bc.camera_id=f.camera_id AND bc.path=f.path AND bc.keep=0 AND b.status IN ('new','later'))
+         AND NOT EXISTS (SELECT 1 FROM block_clips bc JOIN blocks b ON b.id=bc.block_id WHERE bc.camera_id=f.camera_id AND bc.path=f.path AND bc.keep=0 AND b.status IN ('new','later','approved'))
          AND NOT EXISTS (SELECT 1 FROM convert_files c WHERE c.camera_id=f.camera_id AND c.path=f.path AND (
                (c.state IN ({SKIP_STATES}) AND (c.size=f.size OR (c.state='done' AND c.new_size=f.size)))
             OR (c.state='error' AND c.attempts>=3 AND c.size=f.size)
@@ -219,7 +219,7 @@ pub fn junk_pending(conn: &Connection, e: &EpochRange) -> rusqlite::Result<(i64,
     let (t0, t1) = e.ts_range();
     conn.query_row(
         "SELECT count(*), coalesce(sum(f.size),0) FROM files f WHERE f.camera_id=?1 AND f.missing=0 AND f.ts>=?2 AND f.ts<?3
-         AND EXISTS (SELECT 1 FROM block_clips bc JOIN blocks b ON b.id=bc.block_id WHERE bc.camera_id=f.camera_id AND bc.path=f.path AND bc.keep=0 AND b.status IN ('new','later'))",
+         AND EXISTS (SELECT 1 FROM block_clips bc JOIN blocks b ON b.id=bc.block_id WHERE bc.camera_id=f.camera_id AND bc.path=f.path AND bc.keep=0 AND b.status IN ('new','later','approved'))",
         params![e.camera_id, t0, t1],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )

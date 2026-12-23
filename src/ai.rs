@@ -33,8 +33,9 @@ pub fn class_label(id: &str) -> &'static str {
 }
 
 /// Russian name of whatever `detect.cls` holds: a COCO class of YOLO, an AI class or a species.
-pub fn cls_ru(id: &str) -> &'static str {
-    match id {
+/// A species without a translation is shown as the AI wrote it.
+pub fn cls_ru(id: &str) -> String {
+    let ru = match id {
         "fox" => "лиса",
         "weasel" | "stoat" | "ermine" => "ласка",
         "marten" => "куница",
@@ -43,15 +44,39 @@ pub fn cls_ru(id: &str) -> &'static str {
         "rat" => "крыса",
         "mouse" => "мышь",
         "hedgehog" => "ёж",
-        "hare" | "rabbit" => "заяц",
+        "hare" => "заяц",
+        "rabbit" => "кролик",
         "badger" => "барсук",
+        "deer" | "stag" | "doe" => "олень",
+        "roe" => "косуля",
+        "boar" | "hog" => "кабан",
+        "raccoon" => "енот",
+        "coyote" => "койот",
+        "wolf" => "волк",
+        "lynx" => "рысь",
+        "bobcat" => "рыжая рысь",
+        "otter" => "выдра",
+        "beaver" => "бобр",
+        "nutria" | "coypu" => "нутрия",
+        "mole" => "крот",
+        "shrew" | "vole" => "полёвка",
+        "bat" => "летучая мышь",
+        "goat" => "коза",
+        "owl" => "сова",
+        "frog" | "toad" => "лягушка",
+        "snake" => "змея",
+        "lizard" => "ящерица",
         "squirrel" => "белка",
         "chicken" | "hen" | "rooster" => "курица",
         "predator" => "хищник",
         "wild" => "дикий зверь",
         "pet" => "кошка или собака",
-        _ => crate::yolo::class_ru(id),
-    }
+        _ => match crate::yolo::CLASSES.iter().find(|c| c.1 == id) {
+            Some(c) => c.2,
+            None => id,
+        },
+    };
+    ru.to_string()
 }
 
 /// Short context of the camera for the question (English: small models follow it best).
@@ -181,7 +206,7 @@ pub fn norm_class(word: &str, species: &str) -> &'static str {
     by_word(w).or_else(|| by_word(species.trim().to_lowercase().as_str())).unwrap_or("unclear")
 }
 
-fn clean_text(s: &str, max: usize) -> String {
+pub(crate) fn clean_text(s: &str, max: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_string()
 }
 
@@ -194,7 +219,7 @@ fn as_f64(v: &Value) -> Option<f64> {
 }
 
 /// Finds the JSON object in a reply: code fences, words around it and trailing junk are dropped.
-fn json_in(text: &str) -> Option<Value> {
+pub(crate) fn json_in(text: &str) -> Option<Value> {
     let t = text.trim();
     if let Ok(v) = serde_json::from_str::<Value>(t) {
         return Some(v);
@@ -251,34 +276,27 @@ pub fn resolves(c: &Cell, min_conf: f64) -> bool {
 // ---------------------------------------------------------------- what may go to the cloud
 
 /// Why the frames of an epoch may not leave the PC (`None` = they may). Checked at the moment
-/// of sending, on the epoch row read right then. The nursery is refused whatever the settings say.
-pub fn cloud_refusal(role: &str, no_cloud: bool, cloud_ok: bool, never_roles: &[String]) -> Option<&'static str> {
-    if role == "nursery" {
-        return Some("детская: облако запрещено всегда");
-    }
+/// of sending, on the epoch row read right then. Any room may go, the nursery included: what
+/// protects people is the person gate (`people.rs`), which looks at every single frame. The user
+/// can still ban an epoch or a whole role.
+pub fn cloud_refusal(role: &str, no_cloud: bool, never_roles: &[String]) -> Option<&'static str> {
     if never_roles.iter().any(|r| r == role) {
         return Some("роль запрещена для облака в настройках");
     }
-    if role.is_empty() {
-        return Some("у эпохи нет роли");
-    }
     if no_cloud {
-        return Some("запрещено флажком эпохи «не отправлять в облако»");
-    }
-    if matches!(role, "room" | "street" | "test" | "blocked") && !cloud_ok {
-        return Some("комнаты и улица: только если разрешено на экране эпохи");
+        return Some("запрещено флажком «не отправлять в облако»");
     }
     None
 }
 
-/// Epoch row as it is now: (role, no_cloud, cloud_ok).
-pub fn epoch_cloud_row(conn: &Connection, epoch_id: i64) -> rusqlite::Result<Option<(String, bool, bool)>> {
-    conn.query_row("SELECT role, no_cloud, cloud_ok FROM epochs WHERE id=?1", [epoch_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0, r.get::<_, i64>(2)? != 0))).optional()
+/// Epoch row as it is now: (role, no_cloud).
+pub fn epoch_cloud_row(conn: &Connection, epoch_id: i64) -> rusqlite::Result<Option<(String, bool)>> {
+    conn.query_row("SELECT role, no_cloud FROM epochs WHERE id=?1", [epoch_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))).optional()
 }
 
 pub fn epoch_refusal(conn: &Connection, cfg: &Config, epoch_id: i64) -> Option<String> {
     match epoch_cloud_row(conn, epoch_id) {
-        Ok(Some((role, nc, ok))) => cloud_refusal(&role, nc, ok, &cfg.ai.never_cloud_roles).map(String::from),
+        Ok(Some((role, nc))) => cloud_refusal(&role, nc, &cfg.ai.never_cloud_roles).map(String::from),
         Ok(None) => Some("эпоха не найдена".into()),
         Err(e) => Some(format!("база данных: {e}")),
     }
@@ -287,6 +305,7 @@ pub fn epoch_refusal(conn: &Connection, cfg: &Config, epoch_id: i64) -> Option<S
 // ---------------------------------------------------------------- money
 
 /// Euro spent (and reserved by requests still being sent or waiting in a batch) on a provider.
+#[cfg(test)]
 pub fn spent(conn: &Connection, provider: &str) -> rusqlite::Result<f64> {
     conn.query_row(
         "SELECT coalesce(sum(CASE WHEN state IN ('sending','batch') THEN max(est_eur, cost_eur) ELSE cost_eur END),0) FROM ai_requests WHERE provider=?1",
@@ -294,6 +313,18 @@ pub fn spent(conn: &Connection, provider: &str) -> rusqlite::Result<f64> {
         |r| r.get(0),
     )
 }
+
+/// Euro spent and reserved on every cloud provider together: this is what the budget caps.
+pub fn spent_cloud(conn: &Connection) -> rusqlite::Result<f64> {
+    conn.query_row(
+        "SELECT coalesce(sum(CASE WHEN state IN ('sending','batch') THEN max(est_eur, cost_eur) ELSE cost_eur END),0) FROM ai_requests WHERE provider<>'ollama'",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// Models whose answers count, strongest first.
+pub const AUTHORITY: &[&str] = &["claude", "gemini", "openrouter", "ollama"];
 
 /// Cost of one cloud request in euro from token counts.
 pub fn cost_eur(cfg: &Config, tokens_in: i64, tokens_out: i64) -> f64 {
@@ -303,19 +334,19 @@ pub fn cost_eur(cfg: &Config, tokens_in: i64, tokens_out: i64) -> f64 {
 
 /// Expected cost of one cloud request at the NORMAL price: the mean of the requests made so far
 /// (batch ones converted back with the discount they were priced at), or a cautious guess
-/// (picture ≈ 258 tokens per 768 px tile, question ≈ 650, answer ≈ 500).
+/// (picture ≈ 1100 tokens, question ≈ 650, answer ≈ 500).
 pub fn est_request_eur(conn: &Connection, cfg: &Config) -> f64 {
     let measured: Option<f64> = conn
         .query_row(
             "SELECT avg(CASE WHEN b.discount > 0 THEN r.cost_eur / b.discount ELSE r.cost_eur END)
              FROM ai_requests r LEFT JOIN ai_batches b ON b.id=r.batch_id
-             WHERE r.provider='gemini' AND r.state='ok' AND r.model=?1",
+             WHERE r.provider='gemini' AND r.state='ok' AND r.model=?1 AND coalesce(r.grid,'') NOT LIKE 'pack%'",
             [&cfg.ai.gemini.model],
             |r| r.get(0),
         )
         .ok()
         .flatten();
-    let guess = cost_eur(cfg, 258 + 650, 500);
+    let guess = cost_eur(cfg, 1100 + 650, 500);
     match measured {
         Some(m) if m > 0.0 => m.max(guess * 0.5),
         _ => guess,
@@ -393,7 +424,7 @@ pub fn effective_verdict(base: &str, role: &str, dhash: &str, a: Option<&ClipAns
         }
     }
     if asks_ai(base, role) {
-        for provider in ["gemini", "ollama"] {
+        for provider in AUTHORITY.iter().copied() {
             if let Some((cls, conf, res)) = a.ai.get(&(provider.to_string(), dhash.to_string())) {
                 if decides(provider, cls, *conf, *res, m) {
                     if let Some((v, ..)) = verdict_of(cls, "", role) {
@@ -431,7 +462,7 @@ pub fn apply_effective(conn: &Connection, camera_id: i64, path: &str) -> rusqlit
     } else if asks_ai(base["verdict"].as_str().unwrap_or(""), &role) {
         // Per provider only its latest answer counts (a newer prompt version may take back an older,
         // confident one); a weak latest answer falls through to the next provider.
-        for provider in ["gemini", "ollama"] {
+        for provider in AUTHORITY.iter().copied() {
             let a: Option<(String, String, Option<f64>, String, i64)> = conn
                 .query_row(
                     "SELECT cls, coalesce(species,''), conf, coalesce(text,''), resolved FROM ai_verdicts WHERE camera_id=?1 AND path=?2 AND provider=?3 AND dhash=?4 ORDER BY id DESC LIMIT 1",
@@ -573,15 +604,12 @@ mod tests {
     }
 
     #[test]
-    fn the_nursery_never_goes_to_the_cloud_and_rooms_need_consent() {
-        let never = vec!["nursery".to_string()];
-        assert!(cloud_refusal("nursery", false, true, &[]).is_some(), "even with consent and an empty settings list");
-        assert!(cloud_refusal("garden", true, false, &never).is_some());
-        assert!(cloud_refusal("garden", false, false, &never).is_none());
-        assert!(cloud_refusal("coop", false, false, &never).is_none());
-        assert!(cloud_refusal("room", false, false, &never).is_some());
-        assert!(cloud_refusal("street", false, true, &never).is_none());
-        assert!(cloud_refusal("trap", false, false, &["trap".to_string()]).is_some());
+    fn every_role_may_go_unless_the_user_banned_it() {
+        for r in ["nursery", "room", "street", "garden", ""] {
+            assert!(cloud_refusal(r, false, &[]).is_none(), "{r}: people are protected by the person gate, not by the role");
+        }
+        assert!(cloud_refusal("garden", true, &[]).is_some());
+        assert!(cloud_refusal("trap", false, &["trap".to_string()]).is_some());
     }
 
     #[test]

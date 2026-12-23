@@ -115,6 +115,11 @@ async fn check(State(app): State<Shared>, Json(v): Json<Value>) -> ApiResult {
                 Ok(name) => json!({ "ok": true, "text": format!("ключ принят, модель «{name}» доступна (кадры не отправлялись)") }),
                 Err(e) => json!({ "ok": false, "text": e }),
             }
+        } else if what == "openrouter" {
+            match providers::OpenRouter::connect(&cfg).and_then(|g| g.check()) {
+                Ok(t) => json!({ "ok": true, "text": format!("{t} (кадры не отправлялись)") }),
+                Err(e) => json!({ "ok": false, "text": e }),
+            }
         } else {
             match providers::Ollama::status(&cfg.ai.ollama) {
                 Ok(st) => {
@@ -140,13 +145,15 @@ async fn check(State(app): State<Shared>, Json(v): Json<Value>) -> ApiResult {
 async fn settings_get(State(app): State<Shared>) -> ApiResult {
     let c = app.cfg.read().unwrap().clone();
     let (key_ok, key_src) = providers::gemini_key_source(&c.ai.gemini);
+    let (or_ok, or_src) = providers::openrouter_key_source(&c.ai.openrouter);
     let a = &c.ai;
     Ok(Json(json!({
-        "budget_eur": a.budget_eur, "cloud": a.cloud_mode(), "cloud_people": a.cloud_people, "min_conf": a.min_conf, "never_cloud_roles": a.never_cloud_roles,
+        "budget_eur": a.budget_eur, "cloud": a.cloud_mode(), "person_conf": a.person_conf, "executor": a.executor, "min_conf": a.min_conf, "never_cloud_roles": a.never_cloud_roles,
         "ollama": { "enabled": a.ollama.enabled, "url": a.ollama.url, "model": a.ollama.model, "threads": a.ollama.threads, "timeout_secs": a.ollama.timeout_secs },
         "gemini": { "model": a.gemini.model, "key_env": a.gemini.key_env, "key_file": a.gemini.key_file, "key_ok": key_ok, "key_source": key_src,
                     "usd_in_per_m": a.gemini.usd_in_per_m, "usd_out_per_m": a.gemini.usd_out_per_m, "eur_per_usd": a.gemini.eur_per_usd,
                     "batch": a.gemini.batch, "batch_discount": a.gemini.batch_discount },
+        "openrouter": { "model": a.openrouter.model, "key_env": a.openrouter.key_env, "key_file": a.openrouter.key_file, "key_ok": or_ok, "key_source": or_src },
     })))
 }
 
@@ -167,8 +174,11 @@ async fn settings_set(State(app): State<Shared>, Json(v): Json<Value>) -> ApiRes
             }
             .into();
         }
-        if let Some(b) = v.get("cloud_people").and_then(Value::as_bool) {
-            a.cloud_people = b;
+        if let Some(x) = f("person_conf") {
+            a.person_conf = x.clamp(0.05, 0.35);
+        }
+        if let Some(e) = v.get("executor").and_then(Value::as_str).filter(|e| matches!(*e, "gemini" | "openrouter" | "none")) {
+            a.executor = e.into();
         }
         if let Some(m) = f("min_conf") {
             a.min_conf = m.clamp(0.3, 0.99);
@@ -219,6 +229,20 @@ async fn settings_set(State(app): State<Shared>, Json(v): Json<Value>) -> ApiRes
                 }
             }
             a.gemini.batch_discount = a.gemini.batch_discount.clamp(0.05, 1.0);
+        }
+        if let Some(o) = v.get("openrouter") {
+            if let Some(m) = o.get("model").and_then(Value::as_str).map(str::trim).filter(|m| !m.is_empty()) {
+                if !m.chars().all(|c| c.is_ascii_alphanumeric() || "-._/:".contains(c)) {
+                    return Err(bad("Недопустимое имя модели"));
+                }
+                a.openrouter.model = m.to_string();
+            }
+            if let Some(k) = o.get("key_env").and_then(Value::as_str) {
+                a.openrouter.key_env = k.trim().to_string();
+            }
+            if let Some(k) = o.get("key_file").and_then(Value::as_str) {
+                a.openrouter.key_file = k.trim().to_string();
+            }
         }
         c.save(&app.cfg_path).map_err(internal)?;
     }

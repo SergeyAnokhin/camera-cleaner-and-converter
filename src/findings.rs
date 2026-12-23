@@ -42,7 +42,7 @@ fn base_filter(q: &HashMap<String, String>) -> Filter {
     }
     // Doubtful clips an AI found empty: on request, to check the AI.
     if q.get("ai_none").map(|s| s == "1").unwrap_or(false) {
-        verdicts.push("(d.verdict='none' AND d.src IN ('ollama','gemini','user'))".into());
+        verdicts.push("(d.verdict='none' AND d.src NOT IN ('','yolo'))".into());
     }
     w.push(format!("({})", verdicts.join(" OR ")));
     // People in the family rooms are expected: hidden by default.
@@ -117,15 +117,21 @@ pub fn list(conn: &Connection, q: &HashMap<String, String>) -> rusqlite::Result<
     let offset: i64 = q.get("offset").and_then(|s| s.parse().ok()).unwrap_or(0).max(0);
     let f = with_user_filters(base_filter(q), q, "");
     let total: i64 = conn.query_row(&format!("SELECT count(*) {FROM} WHERE {}", f.where_sql), rusqlite::params_from_iter(f.args.iter()), |r| r.get(0))?;
+    // Trophies: wild animals first, then pets, then what nobody has named yet; people last.
+    let order = if q.get("trophies").is_some_and(|s| s == "1") {
+        "CASE d.verdict WHEN 'animal' THEN d.cls IN ('cat','dog') WHEN 'unsure' THEN 2 ELSE 3 END,"
+    } else {
+        ""
+    };
     // The block a clip sits in (a proposal still open or already in quarantine), and whether it would be deleted.
     let sql = format!(
         "SELECT d.id,d.camera_id,c.name,d.path,d.ts,d.epoch_id,e.name,e.role,d.verdict,d.cls,d.conf,d.t,d.x0,d.y0,d.x1,d.y1,d.prio,d.flags,
                 (SELECT b.id || ':' || b.status || ':' || bc.keep FROM block_clips bc JOIN blocks b ON b.id=bc.block_id
-                  WHERE bc.camera_id=d.camera_id AND bc.path=d.path AND b.status IN ('new','later','quarantined','rejected') ORDER BY b.id DESC LIMIT 1)
+                  WHERE bc.camera_id=d.camera_id AND bc.path=d.path AND b.status IN ('new','later','approved','quarantined','rejected') ORDER BY b.id DESC LIMIT 1)
                 , d.src, d.ai_note, d.yolo,
                 (SELECT a.provider || ':' || a.cls || ':' || coalesce(a.conf,0) || ':' || coalesce(a.species,'') FROM ai_verdicts a
                   WHERE a.camera_id=d.camera_id AND a.path=d.path AND a.provider<>'user' ORDER BY a.id DESC LIMIT 1)
-         {FROM} WHERE {} ORDER BY d.prio, d.conf DESC, d.ts DESC LIMIT {limit} OFFSET {offset}",
+         {FROM} WHERE {} ORDER BY {order} d.prio, d.conf DESC, d.ts DESC LIMIT {limit} OFFSET {offset}",
         f.where_sql
     );
     let mut st = conn.prepare(&sql)?;

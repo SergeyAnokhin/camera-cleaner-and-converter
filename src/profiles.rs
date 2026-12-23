@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 /// (id, emoji, label, one-line meaning). Methods per role: docs/methods.md.
 pub const ROLES: &[(&str, &str, &str, &str)] = &[
-    ("nursery", "🧸", "Детская", "мягкая чистка: мусор — только длинная статика; облачный ИИ выключен всегда"),
+    ("nursery", "🧸", "Детская", "мягкая чистка: мусор — только длинная статика"),
     ("garden", "🌳", "Сад / двор", "шумовая маска и зоны; мусор — нет движущегося человека или зверя"),
     ("coop", "🐔", "Курятник", "куры — фон; остаётся 1 лучший клип в день, люди и хищники"),
     ("trap", "🐀", "Ловушки / зверь", "любое пятно на земле ночью важно; мягко к зверям"),
@@ -28,10 +28,9 @@ pub fn role_ok(role: &str) -> bool {
     role.is_empty() || ROLES.iter().any(|r| r.0 == role)
 }
 
-/// Cloud AI is never used on the nursery; other epochs can be banned by the user; rooms and the
-/// street need the user's consent (`cloud_ok`). Same rule as at the moment of sending (`ai::cloud_refusal`).
-pub fn cloud_allowed(role: &str, no_cloud: bool, cloud_ok: bool) -> bool {
-    crate::ai::cloud_refusal(role, no_cloud, cloud_ok, &[]).is_none()
+/// May frames of the epoch be shown to a cloud AI (each one still passes the person gate)?
+pub fn cloud_allowed(role: &str, no_cloud: bool) -> bool {
+    crate::ai::cloud_refusal(role, no_cloud, &[]).is_none()
 }
 
 pub struct EpochRow {
@@ -260,7 +259,7 @@ pub fn timeline(conn: &Connection, camera_id: i64) -> rusqlite::Result<Value> {
         epochs.push(json!({
             "id": e.id, "idx": i, "start": start, "end": end, "span_days": end - start + 1, "active_days": active,
             "clips": clips, "bytes": ebytes, "name": e.name, "role": e.role, "note": e.note, "no_cloud": e.no_cloud, "cloud_ok": e.cloud_ok,
-            "cloud_allowed": cloud_allowed(&e.role, e.no_cloud, e.cloud_ok), "confirmed": e.confirmed || i == 0, "origin": e.origin,
+            "cloud_allowed": cloud_allowed(&e.role, e.no_cloud), "confirmed": e.confirmed || i == 0, "origin": e.origin,
             "zones": serde_json::from_str::<Value>(&e.zones).unwrap_or(json!([])), "frames": frames, "samples": samples,
             "boundary": boundary, "score": e.score,
         }));
@@ -542,7 +541,7 @@ pub fn export_camera(conn: &Connection, cfg: &Config, camera_id: i64) -> Result<
             from: timeparse::day_iso(start),
             to: timeparse::day_iso(end),
             role: if r.role.is_empty() { "other".into() } else { r.role.clone() },
-            cloud_ai: cloud_allowed(&r.role, r.no_cloud, r.cloud_ok),
+            cloud_ai: cloud_allowed(&r.role, r.no_cloud),
             boundary_confirmed: r.confirmed || i == 0,
             note: r.note.clone(),
             clips,
@@ -655,12 +654,9 @@ mod tests {
     }
 
     #[test]
-    fn nursery_never_goes_to_cloud() {
-        assert!(!cloud_allowed("nursery", false, true));
-        assert!(!cloud_allowed("garden", true, false));
-        assert!(cloud_allowed("garden", false, false));
-        assert!(!cloud_allowed("room", false, false), "rooms need consent");
-        assert!(cloud_allowed("room", false, true));
+    fn any_room_may_go_to_the_cloud_unless_the_user_banned_the_epoch() {
+        assert!(cloud_allowed("nursery", false) && cloud_allowed("room", false), "any room: the person gate protects people");
+        assert!(!cloud_allowed("garden", true), "the user's ban");
     }
 
     #[test]

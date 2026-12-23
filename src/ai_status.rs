@@ -22,7 +22,12 @@ async fn status(State(app): State<Shared>) -> ApiResult {
         let yolo = match std::fs::metadata(&path) {
             Ok(m) if m.is_file() && m.len() > 1_000_000 => json!({ "state": "ok", "text": format!("файл весов найден ({:.0} МБ)", m.len() as f64 / 1_048_576.0), "path": cfg.detect.model }),
             Ok(_) => json!({ "state": "bad", "text": "по этому пути лежит не файл весов (пустой или папка)", "path": cfg.detect.model }),
-            Err(_) => json!({ "state": "bad", "text": "файла весов нет: экспортируйте yolov8s.onnx и положите в папку models/ (см. README)", "path": cfg.detect.model }),
+            Err(_) => json!({ "state": "bad", "text": "файла весов нет: команда: python tools/get_models.py (см. README)", "path": cfg.detect.model }),
+        };
+
+        let second = match detect::second_path(&cfg) {
+            Some(_) => json!({ "state": "ok", "text": "работает рядом с YOLO: находит в 2–3 раза больше зверей", "path": cfg.detect.second }),
+            None => json!({ "state": "warn", "text": "файла нет: зверей найдётся заметно меньше. Команда: python tools/get_models.py", "path": cfg.detect.second }),
         };
 
         let o = &cfg.ai.ollama;
@@ -52,7 +57,10 @@ async fn status(State(app): State<Shared>) -> ApiResult {
         };
         let gemini = json!({ "state": state, "text": text, "key_ok": key_ok, "key_source": key_source, "mode": mode, "model": g.model, "budget_eur": cfg.ai.budget_eur });
 
-        json!({ "yolo": yolo, "ollama": ollama, "gemini": gemini })
+        let o = &cfg.ai.openrouter;
+        let (or_ok, or_src) = providers::openrouter_key_source(o);
+        let openrouter = json!({ "state": if or_ok { "ok" } else { "off" }, "text": if or_ok { "ключ найден" } else { "ключа нет (не обязателен)" }, "key_ok": or_ok, "key_source": or_src, "model": o.model });
+        json!({ "megadetector": second, "yolo": yolo, "ollama": ollama, "gemini": gemini, "openrouter": openrouter, "mode": mode, "executor": cfg.ai.executor })
     })
     .await
     .map_err(internal)?;

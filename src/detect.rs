@@ -78,6 +78,8 @@ pub struct DParams {
     pub night_blob: f32,
     /// Empty-room samples: one quiet clip per this many seconds.
     pub sample_step: i64,
+    /// Outdoors: a nameless animal that sits still counts from this confidence (moving or not).
+    pub still_conf: f32,
 }
 
 impl Default for DParams {
@@ -100,6 +102,7 @@ impl Default for DParams {
             gate: crate::blocks::TRACE,
             night_blob: 0.006,
             sample_step: 600,
+            still_conf: 0.35,
         }
     }
 }
@@ -118,6 +121,18 @@ pub fn wants_detect(role: &str) -> bool {
 /// Roles where a four-legged visitor is a pest that matters most.
 pub fn predator_role(role: &str) -> bool {
     matches!(role, "coop" | "trap")
+}
+
+/// Outdoor places where a sitting or far animal is a find. Indoors toys and pets would drown it.
+pub fn wild_role(role: &str) -> bool {
+    matches!(role, "garden" | "coop" | "trap" | "other")
+}
+
+/// Is a clip without motion shown to the detector as well? An animal that sits still or is far away
+/// does not move enough pixels: on real camera-trap videos a third of the animals were in "quiet"
+/// clips (docs/methods.md). Hens by day are the exception.
+pub fn looks_at_quiet(role: &str, night: bool) -> bool {
+    wild_role(role) && (role != "coop" || night)
 }
 
 /// Hash a detect row must carry to count as current for an epoch.
@@ -152,8 +167,8 @@ impl Cut {
     }
 
     pub fn spread(dur: f64) -> Cut {
-        let start = if dur > 6.0 { 2.0 } else { 0.0 };
-        Cut::Spread { start, step: ((dur - start) / 3.0).floor().max(2.0), n: 3 }
+        // From the very first frame: whoever started the recording is often gone two seconds later.
+        Cut::Spread { start: 0.0, step: (dur / 3.0).floor().max(2.0), n: 3 }
     }
 
     pub fn times(&self) -> Vec<f64> {
@@ -166,17 +181,35 @@ impl Cut {
 
 /// Decodes the frames of `cut` as RGB 640x360. Fewer than asked is fine (short or damaged clip).
 pub fn grab_frames(ffmpeg: &str, clip: &Path, cut: Cut, cancel: &dyn Fn() -> bool) -> Result<Vec<Vec<u8>>, AnErr> {
+    // Frames spread over a clip come from its key frames: eight times faster than decoding all of it.
+    // A clip with too few of them is decoded in full.
+    if let Cut::Spread { n, .. } = cut {
+        let quick = grab_with(ffmpeg, clip, cut, true, cancel);
+        match &quick {
+            Ok(f) if f.len() < n.min(2) => {}
+            Err(AnErr::Failed(_)) => {}
+            _ => return quick,
+        }
+    }
+    grab_with(ffmpeg, clip, cut, false, cancel)
+}
+
+fn grab_with(ffmpeg: &str, clip: &Path, cut: Cut, key_frames: bool, cancel: &dyn Fn() -> bool) -> Result<Vec<Vec<u8>>, AnErr> {
     let (start, fps, n) = match cut {
         Cut::Window { start, n } => (start, "1".to_string(), n),
         Cut::Spread { start, step, n } => (start, format!("1/{step:.0}"), n),
     };
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-nostdin", "-nostats", "-v", "error"]);
+    if key_frames {
+        cmd.args(["-skip_frame", "nokey"]);
+    }
+    // `round=up` below: the frame of second N is the one shown at N, so the very first one is not lost.
     if start > 0.0 {
         cmd.args(["-ss", &format!("{start:.1}")]);
     }
     cmd.arg("-i").arg(clip);
-    cmd.args(["-an", "-sn", "-vf", &format!("fps={fps},scale={}:{}:flags=area", yolo::FW, yolo::FH)]);
+    cmd.args(["-an", "-sn", "-vf", &format!("fps={fps}:round=up,scale={}:{}:flags=area", yolo::FW, yolo::FH)]);
     cmd.args(["-frames:v", &n.to_string(), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     hide_window(&mut cmd);
@@ -390,6 +423,30 @@ pub(crate) fn group_of(cls: &str) -> usize {
     }
 }
 
+/// Is a nameless animal of MegaDetector really a bird? It takes hens and crows for animals (98 %),
+/// YOLO names about 60 % of them. A bird is boring, a fox is not, so YOLO's word must be fairly
+/// strong. In a coop by day everything that moves is a hen unless YOLO names a mammal; at night hens
+/// sleep, so a moving animal is a visitor.
+fn settle(role: &str, night: bool, cands: &mut Vec<Cand>) {
+    if role == "coop" && !night {
+        cands.retain(|c| c.det.cls != yolo::BEAST);
+        return;
+    }
+    let at = |c: &Cand| (c.t * 10.0).round() as i64;
+    // A name that counts by itself makes the nameless box needless. A named animal that does not move
+    // is not enough on its own (YOLO calls stumps dogs), so there the word of MegaDetector stays.
+    let names = |c: &&Cand| match c.det.cls {
+        "bird" => c.det.conf >= BIRD_NAME,
+        "person" | yolo::BEAST => false,
+        _ => c.counted,
+    };
+    let named: Vec<(i64, Det)> = cands.iter().filter(names).map(|c| (at(c), c.det.clone())).collect();
+    cands.retain(|c| c.det.cls != yolo::BEAST || !named.iter().any(|(t, b)| *t == at(c) && b.iou(&c.det) > yolo::SAME_IOU));
+}
+
+/// YOLO's confidence in "bird" that outweighs MegaDetector's "animal".
+const BIRD_NAME: f32 = 0.40;
+
 /// Pure: candidates of all frames of one clip -> verdict. `blob` = the largest moving region in the
 /// animals' zone (night rule), `night` = the clip is infrared.
 pub fn judge(role: &str, night: bool, blob: f32, cands: &[Cand], p: &DParams) -> Judged {
@@ -429,6 +486,11 @@ pub fn judge(role: &str, night: bool, blob: f32, cands: &[Cand], p: &DParams) ->
         j.flags.push("weak");
         j.best = Some(Cand2::from(b));
         j.prio = animal_prio;
+    } else if let Some(b) = still_beast(role, cands, p) {
+        j.verdict = "unsure";
+        j.flags.push("still");
+        j.best = Some(Cand2::from(b));
+        j.prio = animal_prio;
     } else if confirmed(1) {
         j.verdict = "bird";
         j.best = best_of(1).map(Cand2::from);
@@ -441,12 +503,78 @@ pub fn judge(role: &str, night: bool, blob: f32, cands: &[Cand], p: &DParams) ->
     j
 }
 
+/// The best animal of MegaDetector that nobody saw move, outdoors.
+fn still_beast<'a>(role: &str, cands: &'a [Cand], p: &DParams) -> Option<&'a Cand> {
+    let fits = |c: &&Cand| c.det.cls == yolo::BEAST && c.det.conf >= p.still_conf && c.in_zone;
+    cands.iter().filter(|_| wild_role(role)).filter(fits).max_by(|a, b| a.det.conf.total_cmp(&b.det.conf))
+}
+
+/// A stump or a garden gnome that looks like an animal is there every day, in the very same box.
+/// Still animals seen in the same place in at least so many clips on so many days are things.
+const THING_CLIPS: usize = 8;
+const THING_DAYS: usize = 4;
+
+/// Which of the still boxes `(day, box)` are things. The usual "repeat detection elimination" of
+/// camera traps, done on a coarse grid of box centres and sizes.
+fn things(boxes: &[(i64, [f32; 4])]) -> Vec<bool> {
+    let key = |b: &[f32; 4]| [(b[0] + b[2]) * 25.0, (b[1] + b[3]) * 25.0, (b[2] - b[0]) * 25.0, (b[3] - b[1]) * 25.0].map(|v| v.round() as i32);
+    let mut at: HashMap<[i32; 4], (usize, HashSet<i64>)> = HashMap::new();
+    for (day, b) in boxes {
+        let e = at.entry(key(b)).or_default();
+        e.0 += 1;
+        e.1.insert(*day);
+    }
+    let around = |k: [i32; 4]| {
+        let (mut n, mut days) = (0usize, HashSet::<i64>::new());
+        for i in 0..81 {
+            let d = [i % 3 - 1, i / 3 % 3 - 1, i / 9 % 3 - 1, i / 27 - 1];
+            if let Some((c, ds)) = at.get(&[k[0] + d[0], k[1] + d[1], k[2] + d[2], k[3] + d[3]]) {
+                n += c;
+                days.extend(ds);
+            }
+        }
+        n >= THING_CLIPS && days.len() >= THING_DAYS
+    };
+    let known: HashMap<[i32; 4], bool> = at.keys().map(|k| (*k, around(*k))).collect();
+    boxes.iter().map(|(_, b)| known[&key(b)]).collect()
+}
+
+/// Takes the things out of the doubtful clips of one epoch; returns how many clips that freed.
+pub fn drop_things(conn: &Connection, e: &EpochInfo) -> rusqlite::Result<usize> {
+    let (t0, t1) = e.ts_range();
+    let rows: Vec<(i64, String, i64, [f32; 4])> = conn
+        .prepare("SELECT id,flags,ts/86400,x0,y0,x1,y1 FROM detect WHERE camera_id=?1 AND ts>=?2 AND ts<?3 AND state=1 AND x0 IS NOT NULL AND flags IN ('still','thing')")?
+        .query_map(params![e.camera_id, t0, t1], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, [r.get::<_, f64>(3)? as f32, r.get::<_, f64>(4)? as f32, r.get::<_, f64>(5)? as f32, r.get::<_, f64>(6)? as f32])))?
+        .collect::<Result<_, _>>()?;
+    let boxes: Vec<(i64, [f32; 4])> = rows.iter().map(|r| (r.2, r.3)).collect();
+    let mut n = 0;
+    for (r, thing) in rows.iter().zip(things(&boxes)) {
+        if thing && r.1 == "still" {
+            n += conn.execute("UPDATE detect SET verdict='none', flags='thing', prio=9 WHERE id=?1 AND verdict='unsure'", [r.0])?;
+        }
+    }
+    Ok(n)
+}
+
 // ---------------------------------------------------------------- analysing one clip
 
 pub struct ClipOut {
     pub frames: usize,
     pub judged: Judged,
     pub rows: Vec<Cand>,
+}
+
+impl ClipOut {
+    /// Adds a second look at other frames of the same clip; its verdict counts when it found somebody.
+    fn absorb(&mut self, more: ClipOut) {
+        self.frames += more.frames;
+        self.rows.extend(more.rows);
+        let person_seen = self.judged.person_seen || more.judged.person_seen;
+        if self.judged.verdict == "none" {
+            self.judged = more.judged;
+        }
+        self.judged.person_seen = person_seen;
+    }
 }
 
 /// Order in which frames are shown to YOLO: the peak first, then outwards.
@@ -478,6 +606,7 @@ pub fn analyse_frames(model: &mut yolo::Model, frames: &[Vec<u8>], times: &[f64]
             break;
         }
     }
+    settle(role, night, &mut cands);
     let judged = judge(role, night, blob, &cands, p);
     // Keep the table small: counted, confident or person boxes only.
     let mut rows: Vec<Cand> = cands.into_iter().filter(|c| c.counted || c.det.conf >= 0.30 || c.det.cls == "person").collect();
@@ -502,7 +631,8 @@ pub struct Task {
 }
 
 /// Clips of the epoch whose motion result is current and that have no current detector result:
-/// gated ones (mode 0), and, for the nursery, one quiet clip per `sample_step` seconds (mode 1).
+/// gated ones (mode 0), every quiet one outdoors, and, for the nursery, one quiet clip per
+/// `sample_step` seconds (mode 1).
 pub fn pending(conn: &Connection, e: &EpochInfo, motion_hash: &str, hash: &str, samples: bool, p: &DParams) -> rusqlite::Result<Vec<Task>> {
     let (t0, t1) = e.ts_range();
     let mut st = conn.prepare(
@@ -541,6 +671,9 @@ pub fn pending(conn: &Connection, e: &EpochInfo, motion_hash: &str, hash: &str, 
     let mut taken: HashSet<i64> = HashSet::new();
     for (mut t, m) in all {
         if m >= p.gate {
+            out.push(t);
+        } else if looks_at_quiet(&e.role, t.night) {
+            t.mode = 1;
             out.push(t);
         } else if samples && e.role == "nursery" {
             let b = t.ts / p.sample_step;
@@ -891,13 +1024,27 @@ pub fn model_path(cfg: &Config) -> PathBuf {
     PathBuf::from(&cfg.detect.model)
 }
 
-/// (id, error): the id of the configured model file, or what is wrong with it.
+/// MegaDetector beside YOLO, when its file is there.
+pub fn second_path(cfg: &Config) -> Option<PathBuf> {
+    Some(PathBuf::from(&cfg.detect.second)).filter(|p| !cfg.detect.second.is_empty() && p.is_file())
+}
+
+/// Opens the detector as configured: one session of each model.
+pub fn open_model(cfg: &Config, threads: usize) -> Result<yolo::Model, String> {
+    yolo::Model::load(&model_path(cfg), second_path(cfg).as_deref(), threads)
+}
+
+/// (id, error): the id of the configured model files, or what is wrong with them.
 pub fn model_status(cfg: &Config) -> Result<String, String> {
     let path = model_path(cfg);
     if !path.exists() {
-        return Err(format!("Нет файла модели «{}». Экспортируйте YOLOv8s в ONNX (см. README) и укажите путь в Настройках", path.display()));
+        return Err(format!("Нет файла модели «{}». Команда: python tools/get_models.py (см. README)", path.display()));
     }
-    yolo::model_id(&path)
+    let id = yolo::model_id(&path)?;
+    Ok(match second_path(cfg) {
+        Some(p) => format!("{id}+{}", yolo::model_id(&p)?),
+        None => id,
+    })
 }
 
 pub fn start_detect(job: Arc<StageJob>, cfg: Config, db_path: PathBuf, epoch_ids: Option<Vec<i64>>, opts: DetOpts) -> Result<(), String> {
@@ -987,7 +1134,7 @@ pub(crate) fn run_detect(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, mode
     }
     job.add_todo(total);
 
-    let (ffmpeg, model_file) = (cfg.tools.ffmpeg.clone(), model_path(cfg));
+    let ffmpeg = cfg.tools.ffmpeg.clone();
     let workers = job.snapshot().workers.max(1);
     for (ui, e) in epochs.iter().enumerate() {
         if job.cancelled() {
@@ -995,6 +1142,7 @@ pub(crate) fn run_detect(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, mode
         }
         let list = &lists[ui];
         if list.is_empty() {
+            drop_things(&conn, e).map_err(e2s)?;
             continue;
         }
         let (ctx, hash) = (ctxs[ui].clone(), &hashes[ui]);
@@ -1007,7 +1155,7 @@ pub(crate) fn run_detect(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, mode
                 s.spawn(|| {
                     let Ok(conn) = db::open(db_path) else { return };
                     // One session per worker, one ONNX thread each: the worker count is the thread count.
-                    let mut model = match yolo::Model::load(&model_file, 1) {
+                    let mut model = match open_model(cfg, 1) {
                         Ok(m) => m,
                         Err(msg) => {
                             *fatal.lock().unwrap() = Some(msg);
@@ -1049,7 +1197,26 @@ pub(crate) fn run_detect(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, mode
                         let day = t.ts.div_euclid(86400);
                         let sel = ctx.choose(day, t.night as u8);
                         let centre = if t.mode == 1 { frames.len() / 2 } else { (((t.peak - times[0]).round() as i64).max(0) as usize).min(frames.len() - 1) };
-                        match analyse_frames(&mut model, &frames, &times, centre, t.mode == 0, &sel, t.night, &e.role, t.blob, &mp, &dp) {
+                        let mut seen = analyse_frames(&mut model, &frames, &times, centre, t.mode == 0, &sel, t.night, &e.role, t.blob, &mp, &dp);
+                        // Nobody at the motion peak: a moth may have made it while a raccoon walked by at the
+                        // start. Outdoors three more frames, spread over the clip, are looked at.
+                        if t.mode == 0 && looks_at_quiet(&e.role, t.night) && seen.as_ref().is_ok_and(|s| s.judged.verdict == "none") {
+                            let wide = Cut::spread(t.dur);
+                            match grab_frames(&ffmpeg, &clip, wide, &|| job.cancelled()) {
+                                Err(AnErr::Cancelled) => return,
+                                Err(AnErr::Failed(_)) => {} // the first look stands
+                                Ok(f) if f.is_empty() => {}
+                                Ok(f) => match analyse_frames(&mut model, &f, &wide.times(), 0, false, &sel, t.night, &e.role, 0.0, &mp, &dp) {
+                                    Ok(more) => {
+                                        if let Ok(s) = &mut seen {
+                                            s.absorb(more);
+                                        }
+                                    }
+                                    Err(x) => seen = Err(x),
+                                },
+                            }
+                        }
+                        match seen {
                             Ok(out) => {
                                 let r = save(&conn, e, t, hash, model_id, 1, t0.elapsed().as_millis() as i64, Some(&out), "", &dp);
                                 job.timed(t0.elapsed().as_micros() as u64);
@@ -1074,6 +1241,7 @@ pub(crate) fn run_detect(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, mode
             let _ = conn.execute("UPDATE runs SET finished=?1, state='error', note=?2 WHERE id=?3", params![db::now(), msg, run_id]);
             return Err(msg);
         }
+        drop_things(&conn, e).map_err(e2s)?;
         let stopped = job.cancelled();
         job.unit(ui, |u| u.state = if stopped { "stopped".into() } else { "done".into() });
     }
@@ -1304,6 +1472,47 @@ mod tests {
     }
 
     #[test]
+    fn a_nameless_animal_is_for_the_ai_and_a_hen_is_not_an_animal() {
+        let p = DParams::default();
+        let see = |role: &str, night: bool, mut v: Vec<Cand>| {
+            settle(role, night, &mut v);
+            let j = judge(role, night, 0.0, &v, &p);
+            (j.verdict, j.best.map(|b| b.cls))
+        };
+        let beast = || vec![cand(10.0, yolo::BEAST, 0.9, Some(0.2), true), cand(11.0, yolo::BEAST, 0.9, Some(0.2), true)];
+        assert_eq!(see("garden", false, beast()), ("unsure", Some(yolo::BEAST)), "somebody is there: who, the AI will say");
+        assert_eq!(see("coop", false, beast()).0, "none", "hens by day");
+        assert_eq!(see("coop", true, beast()).0, "unsure", "hens sleep at night: a visitor");
+        let with_bird = |conf| {
+            let mut v = beast();
+            v.extend([cand(10.0, "bird", conf, Some(0.2), true), cand(11.0, "bird", conf, Some(0.2), true)]);
+            v
+        };
+        assert_eq!(see("garden", false, with_bird(0.7)).0, "bird");
+        let raccoon_called_a_dog = |moving, on| vec![cand(0.0, yolo::BEAST, 0.9, moving, on), cand(0.0, "dog", 0.79, moving, on)];
+        assert_eq!(see("garden", false, raccoon_called_a_dog(Some(0.3), true)), ("animal", Some("dog")));
+        assert_eq!(see("garden", false, raccoon_called_a_dog(None, true)), ("unsure", Some(yolo::BEAST)), "it sits still: MegaDetector's word counts");
+        assert_eq!(see("garden", false, with_bird(0.36)).0, "unsure", "a weak bird may be a fox");
+    }
+
+    #[test]
+    fn an_animal_that_sits_still_counts_outdoors_and_a_stump_does_not() {
+        let p = DParams::default();
+        let still = |conf| vec![Cand { in_zone: true, ..cand(3.0, yolo::BEAST, conf, None, false) }];
+        let j = judge("garden", false, 0.0, &still(0.5), &p);
+        assert_eq!((j.verdict, j.flags.clone()), ("unsure", vec!["still"]));
+        assert_eq!(judge("garden", false, 0.0, &still(0.3), &p).verdict, "none");
+        assert_eq!(judge("nursery", false, 0.0, &still(0.9), &p).verdict, "none", "toys look like animals");
+
+        // The same box on five days, two clips a day; another one twice; an animal that slept there one night.
+        let mut v: Vec<(i64, [f32; 4])> = (0..10).map(|i| (i / 2, [0.50 + i as f32 * 0.0005, 0.6, 0.6, 0.7])).collect();
+        v.extend([(1, [0.1, 0.1, 0.2, 0.2]), (2, [0.1, 0.1, 0.2, 0.2])]);
+        v.extend((0..20).map(|_| (3, [0.8, 0.8, 0.9, 0.95])));
+        let t = things(&v);
+        assert!(t[..10].iter().all(|x| *x) && !t[10..].iter().any(|x| *x), "{t:?}");
+    }
+
+    #[test]
     fn hens_are_birds_and_no_reason_to_keep_a_clip() {
         let p = DParams::default();
         let cands = vec![cand(10.0, "bird", 0.6, Some(0.2), true), cand(11.0, "bird", 0.6, Some(0.2), true)];
@@ -1341,7 +1550,7 @@ mod tests {
         assert_eq!(Cut::around_peak(30.0, 60.0, &p), Cut::Window { start: 28.0, n: 5 });
         assert_eq!(Cut::around_peak(59.0, 60.0, &p), Cut::Window { start: 55.0, n: 5 });
         assert_eq!(Cut::around_peak(3.0, 4.0, &p), Cut::Window { start: 0.0, n: 5 }, "a clip shorter than the window");
-        assert_eq!(Cut::spread(60.0).times(), vec![2.0, 21.0, 40.0]);
+        assert_eq!(Cut::spread(60.0).times(), vec![0.0, 20.0, 40.0]);
     }
 
     fn grey(v: u8) -> Vec<u8> {

@@ -323,7 +323,7 @@ pub(crate) fn check_ready(cfg: &Config) -> Result<(), String> {
     Ok(())
 }
 
-fn run_profile(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, p: &Params, epochs: &[EpochInfo]) -> Result<(), String> {
+pub(crate) fn run_profile(job: &Arc<StageJob>, cfg: &Config, db_path: &Path, p: &Params, epochs: &[EpochInfo]) -> Result<(), String> {
     let conn = db::open(db_path).map_err(|e| e.to_string())?;
     let e2s = |x: rusqlite::Error| x.to_string();
     conn.execute("INSERT INTO runs(kind,started,state) VALUES('profile',?1,'running')", [db::now()]).map_err(e2s)?;

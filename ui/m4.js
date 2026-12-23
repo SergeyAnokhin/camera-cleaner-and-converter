@@ -137,7 +137,11 @@ async function aiSettingsLoad() {
   if (!box) return;
   const s = await api("/api/ai/settings"), o = s.ollama, g = s.gemini;
   box.innerHTML = `
-    <p class="muted">Спорные клипы детектора сначала смотрит модель на этом ПК (Ollama), затем — облако в пределах бюджета. Кадры детской в облако не уходят никогда (проверка в коде при отправке); комнаты и улица — только с разрешения на экране эпохи.</p>
+    <label class="row"><span>Кто отвечает на пакеты автопилота</span><select id="ai-exec">
+      <option value="gemini" ${s.executor === "gemini" ? "selected" : ""}>☁️ Gemini</option>
+      <option value="openrouter" ${s.executor === "openrouter" ? "selected" : ""}>🌐 OpenRouter</option>
+      <option value="none" ${s.executor === "none" ? "selected" : ""}>📋 никто: пакеты разбирает Claude Code</option></select></label>
+    <label class="row"><span>🔒 Порог «возможно, человек»</span><input type="number" id="ai-pconf" min="0.05" max="0.35" step="0.05" value="${s.person_conf}"><small>Кадр, где детектор видит человека хотя бы с такой уверенностью, не покидает ПК. Меньше — строже. Человек целиком под одеялом может остаться незамеченным: такие места запретите облаку в «Эпохах».</small></label>
     <b>🖥️ Ollama (локально)</b>
     <label class="row"><span><input type="checkbox" id="ai-oen" ${o.enabled ? "checked" : ""}> Использовать Ollama</span></label>
     <label class="row"><span>Адрес</span><input type="text" id="ai-ourl" value="${esc(o.url)}" placeholder="http://127.0.0.1:11434"></label>
@@ -150,23 +154,27 @@ async function aiSettingsLoad() {
       <option value="on" ${s.cloud === "on" ? "selected" : ""}>☁️ включено: отправлять в пределах бюджета</option>
       <option value="off" ${s.cloud === "off" ? "selected" : ""}>выключено</option></select></label>
     <label class="row"><span>💶 Потолок расходов на весь архив, €</span><input type="number" id="ai-budget" min="0" step="0.5" value="${s.budget_eur}"><small>Жёсткий: при достижении облако выключается, Ollama работает дальше.</small></label>
-    <label class="row"><span>Модель</span><input type="text" id="ai-gmodel" value="${esc(g.model)}" placeholder="gemini-2.5-flash-lite"><small>Цены (USD за 1 млн токенов) — ниже; по умолчанию для gemini-2.5-flash-lite.</small></label>
-    <label class="row"><span>🔑 Ключ API</span><input type="text" id="ai-genv" value="${esc(g.key_env)}" placeholder="GEMINI_API_KEY"><small>Имя переменной окружения с ключом. Сейчас: ${g.key_ok ? `✅ найден (${esc(g.key_source)})` : `❌ не найден (${esc(g.key_source)})`}. Сам ключ здесь не показывается и в camclean.toml не пишется.</small></label>
+    <label class="row"><span>Модель</span><input type="text" id="ai-gmodel" value="${esc(g.model)}" placeholder="gemini-3.1-flash-lite"><small>Цены (USD за 1 млн токенов) — ниже.</small></label>
+    <label class="row"><span>🔑 Ключ API</span><input type="text" id="ai-genv" value="${esc(g.key_env)}" placeholder="GEMINI_API_KEY_CAMERA_CLEANER_AND_CONVERTER"><small>Имя переменной окружения с ключом. Сейчас: ${g.key_ok ? `✅ найден (${esc(g.key_source)})` : `❌ не найден (${esc(g.key_source)})`}. Сам ключ здесь не показывается и в camclean.toml не пишется.</small></label>
     <label class="row"><span>или файл с ключом (вне git)</span><input type="text" id="ai-gfile" value="${esc(g.key_file)}" placeholder="local/gemini.key"><small>Первая строка файла — ключ. Папка <span class="mono">local/</span> в git не попадает.</small></label>
     <label class="row"><span><input type="checkbox" id="ai-gbatch" ${g.batch ? "checked" : ""}> Пакетный режим Google (Batch API): дешевле, но не сразу</span><small>Запросы уходят одним заданием и обрабатываются асинхронно: ответ приходит через минуты или часы (Google обещает до 24 ч), цена — ${nf(g.batch_discount * 100, 0)} % от обычной. Задание и резерв денег записываются в базу до отправки: перезапуск программы ничего не теряет. Ответы подбираются сами (при запуске, раз в 20 минут, перед «Раз в месяц», по кнопке в карточке ИИ). Действует, когда режим облака — «включено»; выключите флажок, чтобы спрашивать сразу и по полной цене.</small></label>
     <label class="row"><span>Доля обычной цены у пакета</span><input type="number" id="ai-gdisc" min="0.05" max="1" step="0.05" value="${g.batch_discount}"><small>0.5 — скидка 50 %, как у Google. Влияет на прогноз и резерв бюджета; фактическая стоимость считается по токенам из ответа.</small></label>
     <label class="row"><span>Цены: вход / выход, $ за 1 млн токенов; курс € за $</span><span><input type="number" id="ai-pin" step="0.01" min="0" style="width:90px" value="${g.usd_in_per_m}"> / <input type="number" id="ai-pout" step="0.01" min="0" style="width:90px" value="${g.usd_out_per_m}"> · <input type="number" id="ai-rate" step="0.01" min="0" style="width:80px" value="${g.eur_per_usd}"></span></label>
-    <label class="row"><span><input type="checkbox" id="ai-people" ${s.cloud_people ? "checked" : ""}> Отправлять в облако и клипы, где детектор подозревает человека</span><small>Выключено: такие клипы разбирает только Ollama (люди — это семья и гости).</small></label>
     <label class="row"><span>Порог уверенности ответа</span><input type="number" id="ai-minconf" min="0.3" max="0.99" step="0.05" value="${s.min_conf}"><small>Ответ ниже порога вердикт не меняет (клип остаётся спорным и может уйти в облако).</small></label>
     <div class="toolbar"><button data-m4="check" data-what="gemini">🔍 Проверить ключ Gemini</button><span id="ai-gres" class="muted"></span></div>
     <p class="muted">Проверка ключа запрашивает только описание модели: кадры не отправляются и денег не стоит.</p>
-    <div class="toolbar"><button class="primary" data-m4="aisave">💾 Сохранить настройки ИИ</button>${gdFlowBtns({ save: "ai" })}<span id="ai-saveres" class="muted"></span></div>`;
+    <b>🌐 OpenRouter</b>
+    <label class="row"><span>Модель</span><input type="text" id="ai-rmodel" value="${esc(s.openrouter.model)}" placeholder="qwen/qwen3.7-flash"><small>Любая модель OpenRouter, которая понимает картинки. Цену сообщает сам сервис.</small></label>
+    <label class="row"><span>🔑 Имя переменной с ключом</span><input type="text" id="ai-renv" value="${esc(s.openrouter.key_env)}" placeholder="OPENROUTER_API_KEY_CAMERA_CLEANER_AND_CONVERTER"><small>Сейчас: ${s.openrouter.key_ok ? "✅ найден" : "❌ не найден"} (${esc(s.openrouter.key_source)})</small></label>
+    <label class="row"><span>или файл с ключом (вне git)</span><input type="text" id="ai-rfile" value="${esc(s.openrouter.key_file)}" placeholder="local/openrouter.key"></label>
+    <div class="toolbar"><button data-m4="check" data-what="openrouter">🔍 Проверить ключ OpenRouter</button><span id="ai-rres" class="muted"></span></div>
+    <div class="toolbar"><button class="primary" data-m4="aisave">💾 Сохранить настройки ИИ</button><span id="ai-saveres" class="muted"></span></div>`;
 }
 
 async function aiSave() {
   const v = (id) => $("#" + id).value, n = (id) => Number($("#" + id).value);
   const r = await api("/api/ai/settings", {
-    budget_eur: n("ai-budget"), cloud: v("ai-cloud-mode"), cloud_people: $("#ai-people").checked, min_conf: n("ai-minconf"),
+    budget_eur: n("ai-budget"), cloud: v("ai-cloud-mode"), executor: v("ai-exec"), person_conf: n("ai-pconf"), openrouter: { model: v("ai-rmodel"), key_env: v("ai-renv"), key_file: v("ai-rfile") }, min_conf: n("ai-minconf"),
     ollama: { enabled: $("#ai-oen").checked, url: v("ai-ourl"), model: v("ai-omodel"), threads: n("ai-othreads") },
     gemini: { model: v("ai-gmodel"), key_env: v("ai-genv"), key_file: v("ai-gfile"), usd_in_per_m: n("ai-pin"), usd_out_per_m: n("ai-pout"), eur_per_usd: n("ai-rate"), batch: $("#ai-gbatch").checked, batch_discount: n("ai-gdisc") },
   });
@@ -196,7 +204,7 @@ document.addEventListener("click", async (e) => {
       case "selnone": aiSel = new Set(); aiRedraw(); break;
       case "req": await aiShowRequest(Number(b.dataset.id)); aiRedrawReqButtons(); break;
       case "check": {
-        const out = $(b.dataset.what === "gemini" ? "#ai-gres" : "#ai-ores");
+        const out = $({ gemini: "#ai-gres", openrouter: "#ai-rres" }[b.dataset.what] || "#ai-ores");
         out.textContent = "⏳ проверяю…";
         const r = await api("/api/ai/check", { what: b.dataset.what });
         out.textContent = (r.ok ? "✅ " : "❌ ") + r.text;

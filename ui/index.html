@@ -5,22 +5,18 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>camclean — чистка архива камер</title>
 <link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/flow.css">
 </head>
 <body>
 <nav>
   <h1>🧹 camclean</h1>
-  <a href="#/" data-nav="">🏠 Обзор</a>
-  <a href="#/guide" data-nav="guide">🧭 Гид <span class="badge" id="gdnav"></span></a>
-  <a href="#/epochs" data-nav="epochs">📍 Эпохи</a>
-  <a href="#/convert" data-nav="convert">🎞️ Конвертер</a>
-  <a href="#/monthly" data-nav="monthly">📅 Раз в месяц</a>
-  <a href="#/stages" data-nav="stages">🧭 Этапы</a>
-  <a href="#/findings" data-nav="findings">🦊 Находки</a>
-  <a href="#/quarantine" data-nav="quarantine">🗑️ Карантин</a>
-  <a href="#/learn" data-nav="learn">🧠 Обучение</a>
-  <a href="#/settings" data-nav="settings">⚙️ Настройки</a>
+  <a href="#/" data-nav="map">🗺️ Камеры <i id="navlive"></i></a>
+  <a href="#/deck" data-nav="deck">🎯 Карточки</a>
+  <a href="#/trophies" data-nav="trophies">🏆 Трофеи</a>
   <div class="sp"></div>
-  <small id="ver">версия M6</small>
+  <a href="#/workshop" data-nav="workshop">🔧 Мастерская</a>
+  <a href="#/settings" data-nav="settings">⚙️ Настройки</a>
+  <small id="ver"></small>
 </nav>
 <div class="main">
   <div id="jobbar"></div>
@@ -32,9 +28,9 @@
 <script src="/m5.js"></script>
 <script src="/m6.js"></script>
 <script src="/backup.js"></script>
-<script src="/guide.js"></script>
 <script src="/aistatus.js"></script>
-<script src="/readiness.js"></script>
+<script src="/flow.js"></script>
+<script src="/deck.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>
